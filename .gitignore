@@ -1,0 +1,28 @@
+# Local competition inputs
+*.zip
+ssh.txt
+赛题及torch文档/
+
+# Local implementation notes
+实现进度.md
+**/实现进度.md
+
+# Generated operator artifacts
+**/code/build/
+**/code/build_out/
+**/code/build-cpu/
+**/code/examples/build/
+**/code/samples/build/
+**/code/samples/build-npu/
+**/code/tests/ut/build/
+**/code/tests/ut/build_out/
+**/code/**/*.run
+**/code/kernel_meta/
+**/code/__pycache__/
+**/code/**/*.pyc
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
