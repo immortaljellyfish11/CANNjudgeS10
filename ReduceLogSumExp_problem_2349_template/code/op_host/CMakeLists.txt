@@ -52,11 +52,10 @@ target_include_directories(cust_optiling PRIVATE
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/base
 )
 
-set(op_api_dir ${CMAKE_CURRENT_SOURCE_DIR}/../op_api)
 set(generated_api "${ASCEND_AUTOGEN_PATH}/aclnn_reduce_log_sum_exp.cpp")
 set_source_files_properties("${generated_api}" PROPERTIES COMPILE_DEFINITIONS
     "aclnnReduceLogSumExpGetWorkspaceSize=aclnnReduceLogSumExpGeneratedTensorGetWorkspaceSize;aclnnReduceLogSumExp=aclnnReduceLogSumExpGeneratedExecute")
-set(op_api_srcs "${generated_api}" "${op_api_dir}/tensor_axes.cpp")
+set(op_api_srcs "${generated_api}" "${CMAKE_CURRENT_SOURCE_DIR}/tensor_axes.cpp")
 
 npu_op_library(cust_opapi ACLNN
     ${op_api_srcs}
@@ -64,7 +63,6 @@ npu_op_library(cust_opapi ACLNN
 
 target_include_directories(cust_opapi PRIVATE
     ${ASCEND_AUTOGEN_PATH}
-    ${op_api_dir}
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include/aclnn
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include
@@ -99,13 +97,3 @@ npu_op_package_add(${package_name}
         cust_opapi
 )
 
-# Install hand-written op_api headers into RUN package
-if(EXISTS ${op_api_dir} AND IS_DIRECTORY ${op_api_dir})
-    file(GLOB op_api_aclnn_headers ${op_api_dir}/aclnn_*.h ${op_api_dir}/acl_*.h)
-    if(op_api_aclnn_headers)
-        npu_op_package_add(${package_name}
-            FILES ${op_api_aclnn_headers}
-            TYPE ACLNN
-        )
-    endif()
-endif()
