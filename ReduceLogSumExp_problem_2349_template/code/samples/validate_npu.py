@@ -71,13 +71,39 @@ def special_values(name, shape, axes, dtype):
         matrix[0, 6::8], matrix[-1, 6::8] = np.nan, np.inf
         matrix[:, 7::8] = -np.inf
         matrix[0, 7::8] = np.inf
-        if name in ("row_tiles_groups", "column_groups"):
-            # All endpoints are finite for these two outputs. In the row case
-            # index 8508 is inside the second UB tile for every tested dtype.
+        if name == "row_tiles_groups":
+            # Every output contains both special values. Outputs 3 and 4 keep
+            # them in one 64-element repeat, 5 and 6 cross UB tiles, and 7 and
+            # 8 cross both a tile and an outer reduction group. The shape has
+            # eight outputs, so the six cases occupy lanes 2 through 7.
             middle = shape[axes[-1]] // 2 if name == "row_tiles_groups" else reduced // 2
+            next_group = middle + shape[axes[-1]]
+            matrix[:, 2:8] = -2
+            matrix[64, 2], matrix[65, 2] = np.inf, np.nan
+            matrix[64, 3], matrix[65, 3] = np.nan, np.inf
+            matrix[127, 4], matrix[middle, 4] = np.inf, np.nan
+            matrix[127, 5], matrix[middle, 5] = np.nan, np.inf
+            matrix[127, 6], matrix[next_group, 6] = np.inf, np.nan
+            matrix[127, 7], matrix[next_group, 7] = np.nan, np.inf
+        elif name == "column_groups":
+            # Outputs 3 and 4 share one 64-lane repeat in the first group.
+            # Outputs 780 and 781 repeat both orders in the second group.
             matrix[:, 3:5] = -2
-            matrix[middle, 3] = np.inf
-            matrix[middle, 4] = np.nan
+            matrix[:, 780:782] = -2
+            matrix[0, 3], matrix[1, 3] = np.inf, np.nan
+            matrix[0, 4], matrix[1, 4] = np.nan, np.inf
+            matrix[5, 780], matrix[6, 780] = np.inf, np.nan
+            matrix[5, 781], matrix[6, 781] = np.nan, np.inf
+        elif name == "column_tiles":
+            # Each selected output contains both special values. The first
+            # four cover adjacent 64-lane repeats. The last two straddle the
+            # UB tile boundary for the dtype under test.
+            tile = 5824 if dtype == "float32" else 6784
+            lanes = (0, 63, 64, 127, tile - 1, tile)
+            matrix[:, lanes] = -2
+            for lane in lanes:
+                first, second = (np.inf, np.nan) if lane % 2 == 0 else (np.nan, np.inf)
+                matrix[0, lane], matrix[1, lane] = first, second
     ordered = matrix.reshape(tuple(shape[i] for i in order))
     return np.ascontiguousarray(ordered.transpose(np.argsort(order)), dtype=dtype)
 
