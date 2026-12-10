@@ -3,6 +3,8 @@
  * \brief PoissonNllLoss 算子形状推导实现
  */
 
+#include <cstring>
+
 #include "register/op_impl_registry.h"
 #include "exe_graph/runtime/infer_shape_context.h"
 
@@ -12,24 +14,25 @@ namespace ops {
 
 static ge::graphStatus InferShapePoissonNllLoss(gert::InferShapeContext* context)
 {
-    // TODO: 实现形状推导逻辑
-    const gert::Shape* input_shape = (2 > 0) ? context->GetInputShape(0) : nullptr;
-    // 注意：无输入算子时 input_shape 为 nullptr，需在此处手动设置输出 shape
-
-    for (size_t i = 0; i < 1; i++) {
-        gert::Shape* output_shape = context->GetOutputShape(i);
-        if (output_shape == nullptr) {
-            return ge::GRAPH_FAILED;
-        }
-        const gert::Shape* in_shape = (i < 2) ? context->GetInputShape(i) : input_shape;
-        if (in_shape == nullptr) {
-            in_shape = input_shape;
-        }
-        if (in_shape != nullptr) {
-            *output_shape = *in_shape;
-        }
+    const gert::Shape* inputShape = context->GetInputShape(0);
+    gert::Shape* outputShape = context->GetOutputShape(0);
+    if (inputShape == nullptr || outputShape == nullptr) {
+        return ge::GRAPH_FAILED;
     }
-    return ge::GRAPH_SUCCESS;
+
+    const gert::RuntimeAttrs* attrs = context->GetAttrs();
+    const char* reduction = attrs == nullptr ? nullptr : attrs->GetStr(3);
+    if (reduction == nullptr || std::strcmp(reduction, "mean") == 0 ||
+        std::strcmp(reduction, "sum") == 0) {
+        outputShape->SetDimNum(1);
+        outputShape->SetDim(0, 1);
+        return ge::GRAPH_SUCCESS;
+    }
+    if (std::strcmp(reduction, "none") == 0) {
+        *outputShape = *inputShape;
+        return ge::GRAPH_SUCCESS;
+    }
+    return ge::GRAPH_FAILED;
 }
 
 IMPL_OP_INFERSHAPE(PoissonNllLoss).InferShape(InferShapePoissonNllLoss);
