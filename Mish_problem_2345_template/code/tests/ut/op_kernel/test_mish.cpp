@@ -78,6 +78,7 @@ TEST_F(MishKernelTest, test_kernel_run)
     tilingData->totalNum = size;
     tilingData->blockFactor = size;
     tilingData->ubFactor = size;
+    tilingData->streamThroughL2 = 0;
     
     // TODO: tilingKey 应与 op_host/mish_tiling.cpp 中 SetTilingKey 设置的值一致
     ICPU_SET_TILING_KEY(0);

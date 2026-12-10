@@ -9,90 +9,154 @@ namespace NsMish {
 using namespace AscendC;
 
 template <typename Element>
-class Mish {
+__aicore__ inline void Evaluate(LocalTensor<Element> output, LocalTensor<Element> input,
+    LocalTensor<float> wide, LocalTensor<float> exponential, LocalTensor<float> gate, uint32_t count)
+{
+    if constexpr (std::is_same<Element, float>::value) {
+        wide = input;
+    } else {
+        Cast(wide, input, RoundMode::CAST_NONE, count);
+    }
+    SetMaskCount();
+    SetVectorMask<float>(0, count);
+    const UnaryRepeatParams unary;
+    const BinaryRepeatParams binary;
+    Mins<float, false>(exponential, wide, 10.0f, MASK_PLACEHOLDER, 1, unary);
+    Exp<float, false>(exponential, exponential, MASK_PLACEHOLDER, 1, unary);
+    Adds<float, false>(gate, exponential, 2.0f, MASK_PLACEHOLDER, 1, unary);
+    Mul<float, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
+    Adds<float, false>(exponential, gate, 2.0f, MASK_PLACEHOLDER, 1, unary);
+    Div<float, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
+    if constexpr (std::is_same<Element, float>::value) {
+        Mul<float, false>(output, wide, gate, MASK_PLACEHOLDER, 1, binary);
+    } else {
+        Mul<float, false>(gate, gate, wide, MASK_PLACEHOLDER, 1, binary);
+    }
+    SetMaskNorm();
+    ResetMask();
+    if constexpr (!std::is_same<Element, float>::value) {
+        Cast(output, gate, RoundMode::CAST_RINT, count);
+    }
+}
+
+template <typename Element>
+__aicore__ inline void ReadTile(LocalTensor<Element> local, GlobalTensor<Element> source, uint32_t count)
+{
+    const uint32_t bytes = count * sizeof(Element);
+    if (bytes % 32 == 0) {
+        DataCopy(local, source, count);
+    } else {
+        const DataCopyExtParams params{1, bytes, 0, 0, 0};
+        const DataCopyPadExtParams<Element> pad{false, 0, 0, 0};
+        DataCopyPad(local, source, params, pad);
+    }
+}
+
+template <typename Element>
+__aicore__ inline void WriteTile(GlobalTensor<Element> dest, LocalTensor<Element> local, uint32_t count)
+{
+    const uint32_t bytes = count * sizeof(Element);
+    if (bytes % 32 == 0) {
+        DataCopy(dest, local, count);
+    } else {
+        const DataCopyExtParams params{1, bytes, 0, 0, 0};
+        DataCopyPad(dest, local, params);
+    }
+}
+
+template <typename Element>
+__aicore__ inline void SingleTile(GlobalTensor<Element> dest, GlobalTensor<Element> source, uint32_t count)
+{
+    const uint32_t capacity = (count + 63) / 64 * 64;
+    const uint32_t typedBytes = capacity * sizeof(Element);
+    const uint32_t wideBytes = capacity * sizeof(float);
+    LocalTensor<Element> input(TPosition::VECIN, 0, capacity);
+    LocalTensor<Element> output(TPosition::VECOUT, typedBytes, capacity);
+    LocalTensor<float> exponential(TPosition::VECCALC, 2 * typedBytes, capacity);
+    LocalTensor<float> gate(TPosition::VECCALC, 2 * typedBytes + wideBytes, capacity);
+    LocalTensor<float> wide;
+    if constexpr (!std::is_same<Element, float>::value) {
+        wide = LocalTensor<float>(TPosition::VECCALC, 2 * typedBytes + 2 * wideBytes, capacity);
+    }
+    ReadTile(input, source, count);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Evaluate(output, input, wide, exponential, gate, count);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WriteTile(dest, output, count);
+}
+
+template <typename Element>
+class StreamTiles {
 public:
-    __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& data)
+    __aicore__ inline void Run(GlobalTensor<Element> dest, GlobalTensor<Element> source, int64_t length, uint32_t tile)
     {
-        const int64_t start = static_cast<int64_t>(GetBlockIdx()) * data.blockFactor;
-        const int64_t remaining = data.totalNum - start;
-        if (remaining <= 0) {
-            return;
-        }
-        const int64_t length = remaining < data.blockFactor ? remaining : data.blockFactor;
-        const uint32_t tile = static_cast<uint32_t>(data.ubFactor);
-        const uint32_t capacity = (tile + 63u) / 64u * 64u;
-        inputGm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(input) + start, length);
-        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(output) + start, length);
-        pipe.InitBuffer(inputQueue, 2, capacity * sizeof(Element));
-        pipe.InitBuffer(outputQueue, 2, capacity * sizeof(Element));
-        pipe.InitBuffer(exponentialBuffer, capacity * sizeof(float));
-        pipe.InitBuffer(gateBuffer, capacity * sizeof(float));
+        pipe.InitBuffer(inputQueue, 2, tile * sizeof(Element));
+        pipe.InitBuffer(outputQueue, 2, tile * sizeof(Element));
+        constexpr uint32_t slices = std::is_same<Element, float>::value ? 2 : 3;
+        pipe.InitBuffer(scratch, slices * tile * sizeof(float));
+        auto exponential = scratch.Get<float>();
+        auto gate = exponential[tile];
+        LocalTensor<float> wide;
         if constexpr (!std::is_same<Element, float>::value) {
-            pipe.InitBuffer(wideBuffer, capacity * sizeof(float));
+            wide = exponential[2 * tile];
         }
+        Enqueue(source, tile);
         for (int64_t offset = 0; offset < length; offset += tile) {
-            const uint32_t count = length - offset < tile ? static_cast<uint32_t>(length - offset) : tile;
-            CopyIn(offset, count);
-            Compute(count);
-            CopyOut(offset, count);
+            const int64_t remaining = length - offset;
+            const uint32_t count = remaining < tile ? static_cast<uint32_t>(remaining) : tile;
+            if (remaining > tile) {
+                const int64_t next = remaining - tile;
+                Enqueue(source[offset + tile], next < tile ? static_cast<uint32_t>(next) : tile);
+            }
+            auto input = inputQueue.DeQue<Element>();
+            auto output = outputQueue.AllocTensor<Element>();
+            Evaluate(output, input, wide, exponential, gate, count);
+            outputQueue.EnQue(output);
+            inputQueue.FreeTensor(input);
+            auto ready = outputQueue.DeQue<Element>();
+            WriteTile(dest[offset], ready, count);
+            outputQueue.FreeTensor(ready);
         }
     }
 
 private:
-    __aicore__ inline void CopyIn(int64_t offset, uint32_t count)
+    __aicore__ inline void Enqueue(GlobalTensor<Element> source, uint32_t count)
     {
         auto local = inputQueue.AllocTensor<Element>();
-        const DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(Element)), 0, 0, 0};
-        const DataCopyPadExtParams<Element> pad{false, 0, 0, 0};
-        DataCopyPad(local, inputGm[offset], params, pad);
+        ReadTile(local, source, count);
         inputQueue.EnQue(local);
     }
-
-    __aicore__ inline void Compute(uint32_t count)
-    {
-        auto input = inputQueue.DeQue<Element>();
-        auto output = outputQueue.AllocTensor<Element>();
-        LocalTensor<float> wide;
-        if constexpr (std::is_same<Element, float>::value) {
-            wide = input;
-        } else {
-            wide = wideBuffer.Get<float>();
-            Cast(wide, input, RoundMode::CAST_NONE, count);
-        }
-        auto exponential = exponentialBuffer.Get<float>();
-        auto gate = gateBuffer.Get<float>();
-        Mins(exponential, wide, 10.0f, count);
-        Exp(exponential, exponential, count);
-        Adds(gate, exponential, 2.0f, count);
-        Mul(gate, gate, exponential, count);
-        Adds(exponential, gate, 2.0f, count);
-        Div(gate, gate, exponential, count);
-        if constexpr (std::is_same<Element, float>::value) {
-            Mul(output, wide, gate, count);
-        } else {
-            Mul(gate, gate, wide, count);
-            Cast(output, gate, RoundMode::CAST_RINT, count);
-        }
-        outputQueue.EnQue(output);
-        inputQueue.FreeTensor(input);
-    }
-
-    __aicore__ inline void CopyOut(int64_t offset, uint32_t count)
-    {
-        auto local = outputQueue.DeQue<Element>();
-        const DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(Element)), 0, 0, 0};
-        DataCopyPad(outputGm[offset], local, params);
-        outputQueue.FreeTensor(local);
-    }
-
     TPipe pipe;
     TQue<QuePosition::VECIN, 2> inputQueue;
     TQue<QuePosition::VECOUT, 2> outputQueue;
-    TBuf<QuePosition::VECCALC> wideBuffer;
-    TBuf<QuePosition::VECCALC> exponentialBuffer;
-    TBuf<QuePosition::VECCALC> gateBuffer;
-    GlobalTensor<Element> inputGm;
-    GlobalTensor<Element> outputGm;
+    TBuf<QuePosition::VECCALC> scratch;
 };
+
+template <typename Element>
+__aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& data)
+{
+    const int64_t start = static_cast<int64_t>(GetBlockIdx()) * data.blockFactor;
+    const int64_t remaining = data.totalNum - start;
+    if (remaining <= 0) {
+        return;
+    }
+    const int64_t length = remaining < data.blockFactor ? remaining : data.blockFactor;
+    GlobalTensor<Element> source;
+    GlobalTensor<Element> dest;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(input) + start, length);
+    dest.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(output) + start, length);
+    if (data.streamThroughL2) {
+        source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        dest.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    }
+    if (length <= data.ubFactor) {
+        SingleTile(dest, source, static_cast<uint32_t>(length));
+    } else {
+        StreamTiles<Element> op;
+        op.Run(dest, source, length, static_cast<uint32_t>(data.ubFactor));
+    }
+}
 }
 #endif
