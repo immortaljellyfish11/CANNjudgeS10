@@ -8,8 +8,9 @@ namespace optiling {
 namespace {
 constexpr int64_t VECTOR_ELEMENTS = 64;
 constexpr int64_t MIN_CORE_ELEMENTS = 3072;
-constexpr int64_t MAX_TILE_ELEMENTS = 7168;
-constexpr int64_t MAX_BYTES_PER_ELEMENT = 28;
+constexpr int64_t FP32_MAX_TILE = 7168;
+constexpr int64_t FP16_MAX_TILE = 12288;
+constexpr int64_t BF16_MAX_TILE = 8192;
 
 int64_t CeilDivide(int64_t value, int64_t divisor)
 {
@@ -32,8 +33,22 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     uint64_t ubBytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
     const int64_t total = shape->GetStorageShape().GetShapeSize();
-    const int64_t tileLimit = std::min<int64_t>(MAX_TILE_ELEMENTS,
-        ubBytes / MAX_BYTES_PER_ELEMENT / VECTOR_ELEMENTS * VECTOR_ELEMENTS);
+    // Two input and two output slots plus two scratch vectors (three for BF16).
+    int64_t tileLimit;
+    if (desc->GetDataType() == ge::DT_FLOAT) {
+        // Retain the measured FP32 tile and its 256-byte scratch phase on A2.
+        tileLimit = std::min<int64_t>(FP32_MAX_TILE, ubBytes / 28);
+    } else {
+        const bool halfInput = desc->GetDataType() == ge::DT_FLOAT16;
+        const uint64_t bytesPerElement = halfInput ? 12 : 20;
+        const uint64_t reserve = 1024;
+        if (ubBytes <= reserve) {
+            return ge::GRAPH_FAILED;
+        }
+        tileLimit = std::min<int64_t>(halfInput ? FP16_MAX_TILE : BF16_MAX_TILE,
+            (ubBytes - reserve) / bytesPerElement);
+    }
+    tileLimit = tileLimit / VECTOR_ELEMENTS * VECTOR_ELEMENTS;
     if (total < 1 || total > (int64_t{1} << 31) || availableCores < 1 || tileLimit < VECTOR_ELEMENTS) {
         return ge::GRAPH_FAILED;
     }
@@ -46,9 +61,12 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     uint64_t cacheBytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, cacheBytes);
     const uint64_t elementBytes = desc->GetDataType() == ge::DT_FLOAT ? 4 : 2;
-    const uint64_t transferBytes = static_cast<uint64_t>(total) * elementBytes * 2;
-    // Preserve the template layout: a negative tile size requests L2 bypass.
-    data->ubFactor = (cacheBytes != 0 && transferBytes > cacheBytes) ? -tile : tile;
+    const uint64_t inputBytes = static_cast<uint64_t>(total) * elementBytes;
+    // Negative sizes bypass output L2. Aligned tiles leave bit 0 free to retain input L2.
+    data->ubFactor = tile;
+    if (cacheBytes != 0 && inputBytes * 2 > cacheBytes) {
+        data->ubFactor = inputBytes <= cacheBytes ? -(tile + 1) : -tile;
+    }
     workspace[0] = 0;
 
     switch (desc->GetDataType()) {
