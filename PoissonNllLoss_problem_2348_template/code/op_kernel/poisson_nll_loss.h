@@ -29,7 +29,7 @@ __aicore__ inline bool ReuseTargetLog(const PoissonNllLossTilingData& tiling)
 }
 
 // Limit the error of uncompensated lane additions before the final tree.
-constexpr int32_t kPlainTiles = 32;
+constexpr int32_t kPlainTiles = POISSON_PLAIN_TILES;
 
 template <HardEvent event>
 __aicore__ inline void Fence()
@@ -201,7 +201,7 @@ __aicore__ inline uint32_t ExchangePartialSums(
     return plane;
 }
 
-template <typename T, bool kReduction, bool kParallelReduction = false, bool kDoubleBuffer = false>
+template <typename T, bool kReduction, bool kParallelReduction = false, bool kDoubleBuffer = false, bool kGrouped = false>
 class PoissonNllLossStatic {
 public:
     __aicore__ inline PoissonNllLossStatic() = default;
@@ -225,7 +225,11 @@ public:
         rawTarget_ = allocator.template Alloc<T>(inputSlots * n);
         work_ = allocator.template Alloc<float>(outputSlots * n);
         temp_ = allocator.template Alloc<float>(n);
-        mask_ = allocator.template Alloc<uint8_t>(n);
+        // A2 Select uses temporary UB starting at 184 KiB. Each comparison
+        // emits one bit per element. Round the mask up to a 512-byte bank cycle.
+        constexpr bool packMask = kReduction && std::is_same_v<T, half>;
+        const uint32_t maskBytes = packMask ? (n + 4095) / 4096 * 512 : n;
+        mask_ = allocator.template Alloc<uint8_t>(maskBytes);
 
         if constexpr (std::is_same<T, float>::value) {
             x_ = rawX_.template ReinterpretCast<float>();
@@ -274,13 +278,25 @@ public:
 
         const bool multipleTiles = end - begin > tiling_->ubFactor;
         const bool useCompensation = end - begin > kPlainTiles * tiling_->ubFactor;
+        int32_t groupCount = 0;
         int32_t lastCount = 0;
         for (int64_t offset = begin; offset < end; offset += tiling_->ubFactor) {
             const int32_t count = TileCount(end - offset);
             const bool hasPrevious = offset > begin;
-            LoadTile(offset, count, hasPrevious);
+            if constexpr (kParallelReduction && std::is_same_v<T, half>) {
+                if (end - begin > 2 * tiling_->ubFactor) {
+                    CastAndPrefetch(offset, begin, end, count);
+                } else {
+                    LoadTile(offset, count, hasPrevious);
+                }
+            } else {
+                LoadTile(offset, count, hasPrevious);
+            }
             ComputeTile(count, x_, targetValue_, work_);
-            if (multipleTiles) {
+            if constexpr (kGrouped) {
+                AccumulateMagnitude(count, hasPrevious);
+                AccumulateGroup(count, groupCount, !hasPrevious, offset + count == end);
+            } else if (multipleTiles) {
                 if (useCompensation) {
                     AccumulateMagnitude(count, hasPrevious);
                 } else if (hasPrevious) {
@@ -308,8 +324,10 @@ public:
         const uint32_t active = multipleTiles ? tiling_->ubFactor : lastCount;
         LocalTensor<float> sum = multipleTiles ? accumulator_ : work_;
         LocalTensor<float> magnitude = multipleTiles ? compensation_ : x_;
-        if (useCompensation) {
-            Sub(accumulator_, accumulator_, compensation_, active);
+        if (kGrouped || useCompensation) {
+            if constexpr (!kGrouped) {
+                Sub(accumulator_, accumulator_, compensation_, active);
+            }
             const auto scale = ReduceValues(magnitude_, (active + 63) / 64);
             Adds(targetValue_, scale, 0.0f, 1);
             magnitude = targetValue_;
@@ -435,6 +453,26 @@ private:
         DataCopyPad(rawTarget, target_[offset], params, DataCopyPadExtParams<T>{});
     }
 
+    __aicore__ inline void CastAndPrefetch(int64_t offset, int64_t begin, int64_t end, int32_t count)
+    {
+        if (offset == begin) {
+            CopyInputs(offset, count, rawX_, rawTarget_);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        }
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(x_, rawX_, RoundMode::CAST_NONE, count);
+        Cast(targetValue_, rawTarget_, RoundMode::CAST_NONE, count);
+
+        // Both FP16 inputs are dead after the casts. The loss and both
+        // accumulators use only FP32 tensors while MTE2 replaces the inputs.
+        const int64_t next = offset + tiling_->ubFactor;
+        if (next < end) {
+            Fence<HardEvent::V_MTE2>();
+            CopyInputs(next, TileCount(end - next), rawX_, rawTarget_);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        }
+    }
+
     __aicore__ inline void LoadTile(int64_t offset, int32_t count, bool hasPrevious)
     {
         if (hasPrevious) {
@@ -511,6 +549,26 @@ private:
             SetFlag<HardEvent::V_MTE3>(slot);
             WaitFlag<HardEvent::V_MTE3>(slot);
             DataCopyPad(output_[offset], rawTarget, ByteParams(count, sizeof(T)));
+        }
+    }
+
+    // At most eight groups of eight tiles. In this range the compensation
+    // buffer holds the current group, and accumulator_ holds completed groups.
+    __aicore__ inline void AccumulateGroup(int32_t count, int32_t& groupCount, bool first, bool last)
+    {
+        const int32_t tile = tiling_->ubFactor;
+        if (first) {
+            Duplicate(accumulator_, 0.0f, tile);
+        }
+        if (groupCount == 0) {
+            // A final group may start with a partial tile.
+            Duplicate(compensation_, 0.0f, tile);
+        }
+        Add(compensation_, compensation_, work_, count);
+        ++groupCount;
+        if (groupCount == POISSON_GROUP_TILES || last) {
+            Add(accumulator_, accumulator_, compensation_, tile);
+            groupCount = 0;
         }
     }
 

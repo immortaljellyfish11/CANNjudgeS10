@@ -209,8 +209,17 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
         tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_TINY_HALF)
                            : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_TINY_FLOAT);
     } else if (parallelReduction) {
-        tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_2)
-                           : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_3);
+        // GetRange partitions 16-element FP16 units. All cores must have
+        // 33..64 tiles, including the last core after trimming its padding.
+        constexpr int64_t unit = 32 / sizeof(uint16_t);
+        const int64_t minimum = blockDim * (POISSON_PLAIN_TILES * ubFactor + unit) - (unit - 1);
+        const int64_t maximum = blockDim * (POISSON_GROUP_LIMIT * ubFactor);
+        if (isHalf && totalNum >= minimum && totalNum <= maximum) {
+            tilingKey = GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_GROUPED_HALF);
+        } else {
+            tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_2)
+                               : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_3);
+        }
     } else if (!isNone) {
         tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_REDUCE_HALF)
                            : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_REDUCE_FLOAT);

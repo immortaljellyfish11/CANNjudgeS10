@@ -22,6 +22,10 @@ __global__ __aicore__ void poisson_nll_loss(
     if constexpr (schMode == POISSONNLLLOSS_TPL_TINY_HALF || schMode == POISSONNLLLOSS_TPL_TINY_FLOAT) {
         NsPoissonNllLoss::PoissonNllLossTiny<T> op;
         op.Run(input_x, target, loss, tilingData);
+    } else if constexpr (schMode == POISSONNLLLOSS_TPL_GROUPED_HALF) {
+        NsPoissonNllLoss::PoissonNllLossStatic<half, true, true, false, true> op;
+        op.Init(input_x, target, loss, &tilingData, workspace);
+        op.Process();
     } else if constexpr (kParallelReduction) {
         NsPoissonNllLoss::PoissonNllLossStatic<T, true, true> op;
         op.Init(input_x, target, loss, &tilingData, workspace);
