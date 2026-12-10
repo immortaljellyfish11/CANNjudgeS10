@@ -1,14 +1,24 @@
 /*!
  * \file poisson_nll_loss_tiling_data.h
- * \brief tiling data struct
+ * \brief PoissonNllLoss tiling data
  */
 
 #ifndef _POISSONNLLLOSS_TILING_DATA_H_
 #define _POISSONNLLLOSS_TILING_DATA_H_
 
+#include <cstdint>
+
+constexpr int32_t POISSON_REDUCTION_NONE = 0;
+constexpr int32_t POISSON_REDUCTION_SUM = 1;
+constexpr int32_t POISSON_REDUCTION_MEAN = 2;
+
 struct PoissonNllLossTilingData {
-    int64_t totalNum = 0;     // 总元素数量
-    int64_t blockFactor = 1;  // 每个核处理的元素数量
-    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    int64_t totalNum = 0;
+    int32_t ubFactor = 1;
+    int32_t logInput = 1;
+    int32_t full = 0;
+    int32_t reduction = POISSON_REDUCTION_MEAN;
+    float eps = 1e-8f;
 };
+
 #endif
