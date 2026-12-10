@@ -41,13 +41,14 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     const int64_t block = CeilDivide(CeilDivide(total, VECTOR_ELEMENTS), requestedCores) * VECTOR_ELEMENTS;
     data->totalNum = total;
     data->blockFactor = block;
-    data->ubFactor = std::min(tileLimit, block);
+    const int64_t tile = std::min(tileLimit, block);
     context->SetBlockDim(static_cast<uint32_t>(CeilDivide(total, block)));
     uint64_t cacheBytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, cacheBytes);
     const uint64_t elementBytes = desc->GetDataType() == ge::DT_FLOAT ? 4 : 2;
     const uint64_t transferBytes = static_cast<uint64_t>(total) * elementBytes * 2;
-    data->streamThroughL2 = cacheBytes != 0 && transferBytes > cacheBytes;
+    // Preserve the template layout: a negative tile size requests L2 bypass.
+    data->ubFactor = (cacheBytes != 0 && transferBytes > cacheBytes) ? -tile : tile;
     workspace[0] = 0;
 
     switch (desc->GetDataType()) {

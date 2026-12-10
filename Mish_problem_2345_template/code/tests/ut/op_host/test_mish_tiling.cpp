@@ -29,9 +29,9 @@ struct MishTestParam {
 };
 
 static MishTestParam testCases[] = {
-    {"mish_0", {1}, ge::DT_FLOAT16, ge::FORMAT_ND, {1}, ge::DT_FLOAT16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 0UL, "1 64 64 0 ", {0}, 64, 262144, 4096},
-    {"bf16_tail", {257}, ge::DT_BF16, ge::FORMAT_ND, {257}, ge::DT_BF16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 2UL, "257 320 320 0 ", {0}, 64, 262144, 4096},
-    {"fp32_max_size", {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 1UL, "2147483648 33554432 7168 1 ", {0}, 64, 262144, 4096},
+    {"mish_0", {1}, ge::DT_FLOAT16, ge::FORMAT_ND, {1}, ge::DT_FLOAT16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 0UL, "1 64 64 ", {0}, 64, 262144, 4096},
+    {"bf16_tail", {257}, ge::DT_BF16, ge::FORMAT_ND, {257}, ge::DT_BF16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 2UL, "257 320 320 ", {0}, 64, 262144, 4096},
+    {"fp32_max_size", {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 1UL, "2147483648 33554432 -7168 ", {0}, 64, 262144, 4096},
 };
 
 class MishTilingTest : public testing::TestWithParam<MishTestParam> {
