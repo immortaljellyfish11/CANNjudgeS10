@@ -64,7 +64,8 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     data->totalNum = total;
     data->blockFactor = block;
     const int64_t tile = std::min(tileLimit, block);
-    context->SetBlockDim(static_cast<uint32_t>(CeilDivide(total, block)));
+    const int64_t cores = CeilDivide(total, block);
+    context->SetBlockDim(static_cast<uint32_t>(cores));
     uint64_t cacheBytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, cacheBytes);
     const uint64_t elementBytes = desc->GetDataType() == ge::DT_FLOAT ? 4 : 2;
@@ -73,6 +74,17 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     data->ubFactor = tile;
     if (cacheBytes != 0 && inputBytes * 2 > cacheBytes) {
         data->ubFactor = inputBytes <= cacheBytes ? -(tile + 1) : -tile;
+    }
+    // In a single FP32 tile, earlier blocks can absorb extra work.
+    // A multiple of 128 keeps each origin aligned to 64 elements.
+    constexpr int64_t step = 384;
+    const int64_t delta = (cores - 1) * step / 2;
+    if (desc->GetDataType() == ge::DT_FLOAT && cores >= 4 && cores <= 12 &&
+        block + delta <= singleCapacity && block - delta >= cores * VECTOR_ELEMENTS &&
+        data->ubFactor > 0) {
+        // Negative blockFactor denotes the first length; ubFactor holds the decrement.
+        data->blockFactor = -(block + delta);
+        data->ubFactor = step;
     }
     workspace[0] = 0;
 
