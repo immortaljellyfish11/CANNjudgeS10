@@ -13,11 +13,11 @@ using Compute = typename std::conditional<std::is_same<Element, half>::value, ha
 
 template <typename Element>
 __aicore__ inline void Evaluate(LocalTensor<Element> output, LocalTensor<Element> input,
-    LocalTensor<Compute<Element>> scratch, uint32_t stride, uint32_t count)
+    LocalTensor<Compute<Element>> scratch, uint32_t stride, uint32_t count, uint32_t expIndex = 0)
 {
     using T = Compute<Element>;
-    auto exponential = scratch;
-    auto gate = scratch[stride];
+    auto exponential = scratch[expIndex];
+    auto gate = scratch[stride - expIndex];
     LocalTensor<T> x;
     if constexpr (std::is_same<Element, bfloat16_t>::value) {
         x = scratch[2 * stride];
@@ -129,7 +129,9 @@ __aicore__ inline void StreamTiles(GlobalTensor<Element> dest, GlobalTensor<Elem
         if (offset >= 2 * tile) {
             WaitFlag<HardEvent::MTE3_V>(slot);
         }
-        Evaluate(outputs[index], inputs[index], scratch, stride, count);
+        // Keep the two sources of the final multiply in opposite 256-byte phases.
+        const uint32_t expIndex = std::is_same<Element, float>::value ? index : 0;
+        Evaluate(outputs[index], inputs[index], scratch, stride, count, expIndex);
         // Only a later visit to this slot needs the two reuse events.
         const bool reuse = remaining > 2 * tile;
         if (reuse) {
@@ -148,12 +150,23 @@ __aicore__ inline void StreamTiles(GlobalTensor<Element> dest, GlobalTensor<Elem
 template <typename Element>
 __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& data)
 {
-    const int64_t start = static_cast<int64_t>(GetBlockIdx()) * data.blockFactor;
+    const int64_t index = GetBlockIdx();
+    int64_t assigned = data.blockFactor;
+    int64_t start = index * assigned;
+    if constexpr (std::is_same<Element, float>::value) {
+        if (assigned < 0) {
+            // Sum the preceding lengths of the arithmetic progression.
+            const int64_t first = -assigned;
+            const int64_t step = data.ubFactor;
+            start = index * first - index * (index - 1) / 2 * step;
+            assigned = first - index * step;
+        }
+    }
     const int64_t remaining = data.totalNum - start;
     if (remaining <= 0) {
         return;
     }
-    const int64_t length = remaining < data.blockFactor ? remaining : data.blockFactor;
+    const int64_t length = remaining < assigned ? remaining : assigned;
     GlobalTensor<Element> source;
     GlobalTensor<Element> dest;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(input) + start, length);
