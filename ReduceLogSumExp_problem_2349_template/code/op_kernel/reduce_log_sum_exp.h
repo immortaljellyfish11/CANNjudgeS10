@@ -1,77 +1,203 @@
-/*!
- * \file reduce_log_sum_exp.h
- * \brief ReduceLogSumExp 算子 kernel 类定义
- */
-
 #ifndef REDUCELOGSUMEXP_H
 #define REDUCELOGSUMEXP_H
 
 #include "kernel_operator.h"
-#include "kernel_tiling/kernel_tiling.h"
 #include "reduce_log_sum_exp_tiling_data.h"
 #include "reduce_log_sum_exp_tiling_key.h"
 
 namespace NsReduceLogSumExp {
-
 using namespace AscendC;
 
-constexpr int32_t BUFFER_NUM = 2;
+template <HardEvent event>
+__aicore__ inline void Fence()
+{
+    SetFlag<event>(EVENT_ID0);
+    WaitFlag<event>(EVENT_ID0);
+}
 
 template <typename T>
 class ReduceLogSumExp {
 public:
-    __aicore__ inline ReduceLogSumExp(){};
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ReduceLogSumExpTilingData* data)
+    {
+        t = data;
+        input.SetGlobalBuffer((__gm__ T*)x);
+        output.SetGlobalBuffer((__gm__ T*)y);
+        const uint32_t n = t->ubFactor;
+        pipe.InitBuffer(rawIn, n * sizeof(T));
+        pipe.InitBuffer(rawOut, n * sizeof(T));
+        pipe.InitBuffer(fp, 5 * n * sizeof(float));
+        v = fp.Get<float>();
+        m = v[n];
+        s = v[2*n];
+        a = v[3*n];
+        b = v[4*n];
+    }
 
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR axes, GM_ADDR y, const ReduceLogSumExpTilingData* tilingData);
-    __aicore__ inline void Process();
+    __aicore__ inline void Process()
+    {
+        if (t->reduceCount == 1) {
+            for (int64_t off = 0; off < t->outputCount; off += t->ubFactor) {
+                const int n = Tile(t->outputCount - off);
+                auto raw = rawIn.Get<T>();
+                DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
+                Fence<HardEvent::MTE2_MTE3>();
+                DataCopyPad(output[off], raw, Params(n));
+                Fence<HardEvent::MTE3_MTE2>();
+            }
+        } else if (t->lastAxisReduced) {
+            for (int64_t out = 0; out < t->outputCount; ++out) ReduceRow(out);
+        } else {
+            for (int64_t group = 0; group < t->outerCount; ++group) {
+                const int64_t base = Offset(group, t->groupDims);
+                for (int64_t col = 0; col < t->innerSize; col += t->ubFactor) {
+                    ReduceColumns(base + col, group*t->innerSize + col, Tile(t->innerSize - col));
+                }
+            }
+        }
+    }
 
 private:
-    __aicore__ inline void CopyIn(int64_t progress, int64_t currentNum);
-    __aicore__ inline void CopyOut(int64_t progress, int64_t currentNum);
-    __aicore__ inline void Compute(int64_t currentNum);
+    __aicore__ inline DataCopyExtParams Params(int n)
+    {
+        return {1, static_cast<uint32_t>(n * sizeof(T)), 0, 0, 0};
+    }
+    __aicore__ inline int Tile(int64_t left)
+    {
+        return static_cast<int>(left < t->ubFactor ? left : t->ubFactor);
+    }
+    __aicore__ inline int64_t Offset(int64_t index, const int64_t* dims)
+    {
+        int64_t off = 0;
+        for (int i = t->rank - 1; i >= 0 && index; --i) {
+            off += (index % dims[i]) * t->inputStrides[i];
+            index /= dims[i];
+        }
+        return off;
+    }
 
-private:
+    __aicore__ inline void Load(int64_t off, int n)
+    {
+        auto raw = rawIn.Get<T>();
+        Fence<HardEvent::V_MTE2>();
+        DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
+        Fence<HardEvent::MTE2_V>();
+        if constexpr (std::is_same<T, float>::value) {
+            Muls(v, raw.template ReinterpretCast<float>(), 1.0f, n);
+        } else {
+            Cast(v, raw, RoundMode::CAST_NONE, n);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+    __aicore__ inline void Store(int64_t off, int n)
+    {
+        auto raw = rawOut.Get<T>();
+        if constexpr (std::is_same<T, float>::value) {
+            Muls(raw.template ReinterpretCast<float>(), v, 1.0f, n);
+        } else {
+            Cast(raw, v, RoundMode::CAST_RINT, n);
+        }
+        Fence<HardEvent::V_MTE3>();
+        DataCopyPad(output[off], raw, Params(n));
+        Fence<HardEvent::MTE3_V>();
+    }
+    __aicore__ inline float ReadScalar(const LocalTensor<float>& vec)
+    {
+        Fence<HardEvent::V_S>();
+        float value = vec.GetValue(0);
+        Fence<HardEvent::S_V>();
+        return value;
+    }
+
+    __aicore__ inline void ReduceRow(int64_t out)
+    {
+        const int64_t base = Offset(out, t->outputDims);
+        float maxSeen = 0.0f;
+        for (int64_t group = 0; group < t->outerCount; ++group) {
+            const int64_t row = base + Offset(group, t->groupDims);
+            for (int64_t col = 0; col < t->innerSize; col += t->ubFactor) {
+                const int n = Tile(t->innerSize - col);
+                Load(row + col, n);
+                ReduceMax(m, v, b, n);
+                const float tileMax = ReadScalar(m);
+                if ((group == 0 && col == 0) || tileMax > maxSeen) maxSeen = tileMax;
+            }
+        }
+
+        float sum = 0.0f;
+        float residual = 0.0f;
+        for (int64_t group = 0; group < t->outerCount; ++group) {
+            const int64_t row = base + Offset(group, t->groupDims);
+            for (int64_t col = 0; col < t->innerSize; col += t->ubFactor) {
+                const int n = Tile(t->innerSize - col);
+                Load(row + col, n);
+                Adds(v, v, -maxSeen, n);
+                PipeBarrier<PIPE_V>();
+                Exp(v, v, n);
+                PipeBarrier<PIPE_V>();
+                ReduceSum(s, v, b, n);
+                // Positive residual stores the mass lost in the preceding rounded addition.
+                const volatile float term = ReadScalar(s) + residual;
+                const volatile float next = sum + term;
+                const volatile float increment = next - sum;
+                residual = term - increment;
+                sum = next;
+            }
+        }
+        Duplicate(v, sum + residual, 1);
+        PipeBarrier<PIPE_V>();
+        Ln(v, v, 1);
+        PipeBarrier<PIPE_V>();
+        Adds(v, v, maxSeen, 1);
+        PipeBarrier<PIPE_V>();
+        Store(out, 1);
+    }
+
+    // Consecutive lanes are independent outputs with a common reduction schedule.
+    __aicore__ inline void ReduceColumns(int64_t base, int64_t out, int n)
+    {
+        Load(base, n);
+        Muls(m, v, 1.0f, n);
+        PipeBarrier<PIPE_V>();
+        for (int64_t row = 1; row < t->reduceCount; ++row) {
+            Load(base + Offset(row, t->reduceDims), n);
+            Max(m, m, v, n);
+            PipeBarrier<PIPE_V>();
+        }
+
+        Duplicate(s, 0.0f, n);
+        Duplicate(b, 0.0f, n);
+        PipeBarrier<PIPE_V>();
+        for (int64_t row = 0; row < t->reduceCount; ++row) {
+            Load(base + Offset(row, t->reduceDims), n);
+            Sub(v, v, m, n);
+            PipeBarrier<PIPE_V>();
+            Exp(v, v, n);
+            PipeBarrier<PIPE_V>();
+            Add(v, v, b, n);  // Correct this exponential by the previous residual.
+            PipeBarrier<PIPE_V>();
+            Add(a, s, v, n);
+            PipeBarrier<PIPE_V>();
+            Sub(b, a, s, n);
+            PipeBarrier<PIPE_V>();
+            Sub(b, v, b, n);
+            Muls(s, a, 1.0f, n);
+            PipeBarrier<PIPE_V>();
+        }
+        Add(s, s, b, n);
+        PipeBarrier<PIPE_V>();
+        Ln(v, s, n);
+        PipeBarrier<PIPE_V>();
+        Add(v, v, m, n);
+        PipeBarrier<PIPE_V>();
+        Store(out, n);
+    }
+
+    const ReduceLogSumExpTilingData* t;
     TPipe pipe;
-    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueX;
-    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueY;
-
-    GlobalTensor<T> inputGMX;
-    GlobalTensor<T> outputGMY;
-
-    int64_t blockLength_ = 0;
-    int64_t ubLength_ = 0;
+    TBuf<TPosition::VECCALC> rawIn, rawOut, fp;
+    GlobalTensor<T> input, output;
+    LocalTensor<float> v, m, s, a, b;
 };
-
-// TODO: 实现具体的 kernel 逻辑
-template <typename T>
-__aicore__ inline void ReduceLogSumExp<T>::Init(GM_ADDR x, GM_ADDR axes, GM_ADDR y, const ReduceLogSumExpTilingData* tilingData)
-{
-    // TODO: 实现 Init 逻辑
-}
-
-template <typename T>
-__aicore__ inline void ReduceLogSumExp<T>::CopyIn(int64_t progress, int64_t currentNum)
-{
-    // TODO: 实现 CopyIn 逻辑
-}
-
-template <typename T>
-__aicore__ inline void ReduceLogSumExp<T>::Compute(int64_t currentNum)
-{
-    // TODO: 实现 Compute 逻辑
-}
-
-template <typename T>
-__aicore__ inline void ReduceLogSumExp<T>::CopyOut(int64_t progress, int64_t currentNum)
-{
-    // TODO: 实现 CopyOut 逻辑
-}
-
-template <typename T>
-__aicore__ inline void ReduceLogSumExp<T>::Process()
-{
-    // TODO: 实现 Process 逻辑
-}
-
 } // namespace NsReduceLogSumExp
-#endif // REDUCELOGSUMEXP_H
+#endif
