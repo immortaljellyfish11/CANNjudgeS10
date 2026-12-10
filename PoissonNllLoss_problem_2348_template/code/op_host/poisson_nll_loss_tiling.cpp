@@ -18,11 +18,13 @@
 
 namespace optiling {
 
+// The 32 KiB reserve includes up to 1 KiB for one FP32 magnitude per 64 lanes.
 constexpr int64_t kReserveUbBytes = 32 * 1024;
 constexpr int64_t kMinUbFactor = 256;
 constexpr int64_t kMaxUbFactor = 16384;
 constexpr int64_t kVectorAlign = 64;
-constexpr int64_t kNoneMinElementsPerCore = 8192;
+constexpr int64_t kNoneElementsPerCore = 2048;
+constexpr int64_t kReductionElementsPerCore = 4096;
 
 static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, uint32_t& aivCores)
 {
@@ -71,13 +73,13 @@ static int32_t ParseReduction(const char* reduction)
     return -1;
 }
 
-static uint32_t ChooseBlockDim(int64_t totalNum, int32_t reduction, uint32_t aivCores)
+static uint32_t ChooseBlockDim(int64_t totalNum, int32_t reduction, int64_t ubFactor, uint32_t aivCores)
 {
-    if (reduction != POISSON_REDUCTION_NONE) {
+    if (reduction != POISSON_REDUCTION_NONE && totalNum <= 2 * ubFactor) {
         return 1;
     }
-    const int64_t usefulCores =
-        std::max<int64_t>(1, (totalNum + kNoneMinElementsPerCore - 1) / kNoneMinElementsPerCore);
+    const int64_t elementsPerCore = reduction == POISSON_REDUCTION_NONE ? kNoneElementsPerCore : kReductionElementsPerCore;
+    const int64_t usefulCores = (totalNum + elementsPerCore - 1) / elementsPerCore;
     return static_cast<uint32_t>(std::min<int64_t>(aivCores, usefulCores));
 }
 
@@ -149,15 +151,29 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
     PoissonNllLossTilingData* tiling = context->GetTilingData<PoissonNllLossTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
 
-    const int64_t typeSize = static_cast<int64_t>(ge::GetSizeInBytes(1, dataType));
-    const int64_t bytesPerElement = dataType == ge::DT_FLOAT16 ? (reduction == POISSON_REDUCTION_NONE ? 21 : 29) : (reduction == POISSON_REDUCTION_NONE ? 17 : 25);
+    const bool isHalf = dataType == ge::DT_FLOAT16;
+    const bool isNone = reduction == POISSON_REDUCTION_NONE;
+    const int64_t bytesPerElement = (isHalf ? 21 : 17) + (isNone ? 0 : 8);
     const int64_t availableBytes = static_cast<int64_t>(ubSize) - kReserveUbBytes;
-    int64_t ubFactor = AlignDown(availableBytes / bytesPerElement, kVectorAlign);
-    ubFactor = std::max(kMinUbFactor, std::min(kMaxUbFactor, ubFactor));
-    OP_CHECK_IF(
-        ubFactor > std::numeric_limits<int32_t>::max(),
-        OP_LOGE(context, "UB factor exceeds vector API count"),
-        return ge::GRAPH_FAILED);
+    int64_t ubFactor = std::min(kMaxUbFactor, AlignDown(availableBytes / bytesPerElement, kVectorAlign));
+    OP_CHECK_IF(ubFactor < kMinUbFactor, OP_LOGE(context, "insufficient UB for a tile"), return ge::GRAPH_FAILED);
+    const uint32_t blockDim = ChooseBlockDim(totalNum, reduction, ubFactor, aivCores);
+    const bool parallelReduction = !isNone && blockDim > 1;
+    bool doubleBuffer = false;
+    if (isNone) {
+        // Two input slots, plus a second output slot only for FP32.
+        const int64_t doubleBytes = bytesPerElement + (isHalf ? 4 : 12);
+        const int64_t doubleTile = std::min(kMaxUbFactor, AlignDown(availableBytes / doubleBytes, kVectorAlign));
+        const int64_t alignment = isHalf ? 16 : 8;
+        const int64_t minElements = AlignDown(totalNum / blockDim, alignment) - (alignment - 1);
+        doubleBuffer = doubleTile >= kMinUbFactor && minElements > 2 * doubleTile;
+        if (doubleBuffer) {
+            ubFactor = doubleTile;
+        }
+    }
+    ubFactor = std::min(ubFactor, AlignDown(totalNum + kVectorAlign - 1, kVectorAlign));
+    OP_CHECK_IF(parallelReduction && 2 * blockDim * POISSON_PARTIAL_SLOT_BYTES > ubFactor * sizeof(float),
+        OP_LOGE(context, "partial sums exceed UB staging space"), return ge::GRAPH_FAILED);
 
     tiling->totalNum = totalNum;
     tiling->ubFactor = static_cast<int32_t>(ubFactor);
@@ -166,7 +182,7 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
     tiling->reduction = reduction;
     tiling->eps = eps;
 
-    const uint32_t blockDim = ChooseBlockDim(totalNum, reduction, aivCores);
+    tiling->noneDoubleBuffer = doubleBuffer ? 1 : 0;
     context->SetBlockDim(blockDim);
     if (blockDim > 1) {
         OP_CHECK_IF(
@@ -178,10 +194,25 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
     size_t* workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
     workspaceSizes[0] = 0;
+    if (parallelReduction) {
+        platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+        workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() + 2 * blockDim * POISSON_PARTIAL_SLOT_BYTES;
+    }
 
-    const uint64_t tilingKey = dataType == ge::DT_FLOAT16
-        ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_0)
-        : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_1);
+    uint64_t tilingKey;
+    if (totalNum == 1 || (isNone && totalNum <= POISSON_FP32_REPEAT)) {
+        tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_TINY_HALF)
+                           : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_TINY_FLOAT);
+    } else if (parallelReduction) {
+        tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_2)
+                           : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_3);
+    } else if (!isNone) {
+        tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_REDUCE_HALF)
+                           : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_REDUCE_FLOAT);
+    } else {
+        tilingKey = isHalf ? GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_0)
+                           : GET_TPL_TILING_KEY(POISSONNLLLOSS_TPL_SCH_MODE_1);
+    }
     context->SetTilingKey(tilingKey);
     return ge::GRAPH_SUCCESS;
 }
