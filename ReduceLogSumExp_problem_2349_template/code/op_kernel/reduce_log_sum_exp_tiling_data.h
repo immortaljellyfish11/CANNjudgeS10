@@ -9,6 +9,7 @@
 #include <cstdint>
 
 constexpr int32_t REDUCE_LOG_SUM_EXP_MAX_RANK = 8;
+constexpr uint32_t REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES = 32;
 
 struct ReduceLogSumExpTilingData {
     int64_t inputDims[REDUCE_LOG_SUM_EXP_MAX_RANK] = {0};

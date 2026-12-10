@@ -18,18 +18,24 @@ __aicore__ inline void Fence()
 template <typename T>
 class ReduceLogSumExp {
 public:
+    template <bool kParallel>
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR axes, GM_ADDR y, const ReduceLogSumExpTilingData* data)
     {
+        InitSocState();
         t = data;
         input.SetGlobalBuffer((__gm__ T*)x);
         output.SetGlobalBuffer((__gm__ T*)y);
-        if (!ConfigureReduction(axes)) return;
+        if constexpr (!kParallel) {
+            if (!ConfigureReduction(axes)) return;
+        }
         const uint32_t n = t->ubFactor;
-        pipe.InitBuffer(rawIn, n * sizeof(T));
-        pipe.InitBuffer(rawOut, n * sizeof(T));
-        pipe.InitBuffer(fp, 5 * n * sizeof(float));
-        finite = rawOut.Get<uint8_t>();
-        v = fp.Get<float>();
+        LocalMemAllocator<Hardware::UB> allocator;
+        // A single contiguous row can borrow the output slot and the maximum
+        // scratch slot until it is reduced. The other paths use n elements.
+        rawIn = allocator.template Alloc<T>(2 * n);
+        rawOut = rawIn[n];
+        finite = rawOut.template ReinterpretCast<uint8_t>();
+        v = allocator.template Alloc<float>(5 * n);
         m = v[n];
         s = v[2*n];
         a = v[3*n];
@@ -62,25 +68,29 @@ public:
         } else if (reduceCount == 1) {
             for (int64_t off = begin; off < end; off += t->ubFactor) {
                 const int n = Tile(end - off);
-                auto raw = rawIn.Get<T>();
+                auto raw = rawIn;
                 DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
                 Fence<HardEvent::MTE2_MTE3>();
                 DataCopyPad(output[off], raw, Params(n));
                 Fence<HardEvent::MTE3_MTE2>();
             }
         } else if (lastAxisReduced) {
-            if (outerCount == 1 && innerSize <= t->ubFactor) {
+            if (outerCount == 1 && innerSize <= 2 * t->ubFactor) {
                 constexpr int align = 32 / sizeof(T);
                 const int n = static_cast<int>(innerSize);
                 const int pitch = (n + align - 1) / align * align;
                 // Vector repeat counts are uint8_t on A2.
-                const int capacity = static_cast<int>(t->ubFactor / pitch);
+                const int capacity = pitch > t->ubFactor ? 1 : static_cast<int>(t->ubFactor / pitch);
                 const int rowsPerBatch = capacity < 255 ? capacity : 255;
                 for (int64_t out = begin; out < end; out += rowsPerBatch) {
                     const int rows = static_cast<int>(end - out < rowsPerBatch ? end - out : rowsPerBatch);
                     if (rows == 1) ReduceSingleTileRow(out);
                     else ReduceRowBatch(out, rows, n, pitch);
                 }
+            } else if (outerCount == 1) {
+                for (int64_t out = begin; out < end; ++out) ReduceLongRow(out);
+            } else if (reduceCount <= t->ubFactor) {
+                ReduceGroupedRows(begin, end);
             } else {
                 for (int64_t out = begin; out < end; ++out) ReduceRow(out);
             }
@@ -100,6 +110,66 @@ public:
                 col = 0;
             }
         }
+    }
+
+    __aicore__ inline void ProcessParallel(GM_ADDR axes, GM_ADDR workspace)
+    {
+        constexpr int64_t align = 512 / sizeof(T);
+        constexpr uint32_t slotElements = REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES / sizeof(float);
+        constexpr uint16_t syncFlag = 8;
+        const uint32_t blocks = GetBlockNum();
+        const uint32_t block = GetBlockIdx();
+        const int64_t units = t->inputCount / align;
+        const int64_t perCore = units / blocks;
+        const int64_t extra = units % blocks;
+        const int64_t begin = (block * perCore + (block < extra ? block : extra)) * align;
+        const int64_t end = block + 1 == blocks ? t->inputCount : begin + (perCore + (block < extra)) * align;
+
+        float localMax;
+        float localSum;
+        ReduceRange(begin, end - begin, localMax, localSum);
+
+        // The identities in the padding lanes let core 0 reduce both dense planes.
+        const uint32_t plane = blocks * slotElements;
+        GlobalTensor<float> partials;
+        partials.SetGlobalBuffer((__gm__ float*)GetUserWorkspace(workspace));
+        Duplicate(a, -kInf, slotElements);
+        Duplicate(b, 0.0f, slotElements);
+        PipeBarrier<PIPE_V>();
+        Duplicate(a, localMax, 1);
+        Duplicate(b, localSum, 1);
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(partials[block * slotElements], a, slotElements);
+        DataCopy(partials[plane + block * slotElements], b, slotElements);
+        PipeBarrier<PIPE_MTE3>();
+        CrossCoreSetFlag<0, PIPE_MTE3>(syncFlag);
+        CrossCoreWaitFlag<0, PIPE_S>(syncFlag);
+        // All cores reach the barrier, even when the supplied axes tensor is invalid.
+        if (block != 0 || !ConfigureReduction(axes)) return;
+
+        Fence<HardEvent::S_MTE2>();
+        DataCopy(m, partials, plane);
+        DataCopy(s, partials[plane], plane);
+        Fence<HardEvent::MTE2_V>();
+        TileReduce<true>(a, m, plane);
+        const float maxSeen = ReadScalar(a);
+        if (AbsBits(maxSeen) >= 0x7f800000U) {
+            StoreRowValue(0, maxSeen);
+            return;
+        }
+        Adds(m, m, -maxSeen, plane);
+        PipeBarrier<PIPE_V>();
+        Exp(m, m, plane);
+        PipeBarrier<PIPE_V>();
+        Mul(m, m, s, plane);
+        PipeBarrier<PIPE_V>();
+        TileReduce<false>(a, m, plane);
+        PipeBarrier<PIPE_V>();
+        Ln(v, a, 1);
+        PipeBarrier<PIPE_V>();
+        Adds(v, v, maxSeen, 1);
+        PipeBarrier<PIPE_V>();
+        Store(0, 1);
     }
 
 private:
@@ -145,10 +215,12 @@ private:
     {
         return {1, static_cast<uint32_t>(n * sizeof(T)), 0, 0, 0};
     }
+
     __aicore__ inline int Tile(int64_t left)
     {
         return static_cast<int>(left < t->ubFactor ? left : t->ubFactor);
     }
+
     __aicore__ inline int64_t Offset(int64_t index, const int64_t* dims)
     {
         int64_t off = 0;
@@ -159,9 +231,8 @@ private:
         return off;
     }
 
-    __aicore__ inline void ConvertInput(int n)
+    __aicore__ inline void ConvertInput(const LocalTensor<T>& raw, int n)
     {
-        const auto raw = rawIn.Get<T>();
         if constexpr (std::is_same<T, float>::value) {
             Muls(v, raw.template ReinterpretCast<float>(), 1.0f, n);
         } else {
@@ -170,27 +241,40 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
+    // Rows consume the original input once. FP32 can arrive directly in v.
+    // Columns retain rawIn for a second pass over the same values.
+    __aicore__ inline LocalTensor<T> RowInput()
+    {
+        if constexpr (std::is_same<T, float>::value) return v;
+        return rawIn;
+    }
+
+    __aicore__ inline void ConvertRows(int n)
+    {
+        if constexpr (!std::is_same<T, float>::value) ConvertInput(rawIn, n);
+    }
+
     __aicore__ inline void Load(int64_t off, int n)
     {
-        auto raw = rawIn.Get<T>();
         Fence<HardEvent::V_MTE2>();
-        DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
+        DataCopyPad(RowInput(), input[off], Params(n), DataCopyPadExtParams<T>{});
         Fence<HardEvent::MTE2_V>();
-        ConvertInput(n);
+        ConvertRows(n);
     }
 
     __aicore__ inline void Store(int64_t off, int n)
     {
-        auto raw = rawOut.Get<T>();
         if constexpr (std::is_same<T, float>::value) {
-            Muls(raw.template ReinterpretCast<float>(), v, 1.0f, n);
+            Fence<HardEvent::V_MTE3>();
+            DataCopyPad(output[off], v, Params(n));
         } else {
-            Cast(raw, v, RoundMode::CAST_RINT, n);
+            Cast(rawOut, v, RoundMode::CAST_RINT, n);
+            Fence<HardEvent::V_MTE3>();
+            DataCopyPad(output[off], rawOut, Params(n));
         }
-        Fence<HardEvent::V_MTE3>();
-        DataCopyPad(output[off], raw, Params(n));
         Fence<HardEvent::MTE3_V>();
     }
+
     __aicore__ inline float ReadScalar(const LocalTensor<float>& vec)
     {
         Fence<HardEvent::V_S>();
@@ -215,13 +299,42 @@ private:
         Store(out, 1);
     }
 
+    // Use an explicit vector tree so static UB needs no TPipe event allocator.
+    // Each vector repeat produces one dense partial. The largest tile needs
+    // at most 512 partials and eight second-level results.
+    template <bool FindMax>
+    __aicore__ inline void TileReduce(const LocalTensor<float>& dst,
+        const LocalTensor<float>& src, int n)
+    {
+        auto values = src;
+        SetMaskCount();
+        int level = 0;
+        do {
+            const int next = (n + 63) / 64;
+            const auto partials = next == 1 ? dst : b[level * 512];
+            SetVectorMask<float, MaskMode::COUNTER>(0, n);
+            if constexpr (FindMax) {
+                WholeReduceMax<float, false>(partials, values, MASK_PLACEHOLDER,
+                    1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+            } else {
+                WholeReduceSum<float, false>(partials, values, MASK_PLACEHOLDER, 1, 1, 1, 8);
+            }
+            PipeBarrier<PIPE_V>();
+            values = partials;
+            ++level;
+            n = next;
+        } while (n > 1);
+        ResetMask();
+        SetMaskNorm();
+    }
+
     // The single-tile maximum leaves the original input available in UB.
     __aicore__ inline void ReduceSingleTileRow(int64_t out)
     {
         const int n = static_cast<int>(innerSize);
         Load(out * innerSize, n);
-        ReduceMax(m, v, b, n);
-        const float rowMax = ReadScalar(m);
+        TileReduce<true>(a, v, n);
+        const float rowMax = ReadScalar(a);
         if ((__builtin_bit_cast(uint32_t, rowMax) & 0x7fffffffU) >= 0x7f800000U) {
             StoreRowValue(out, rowMax);
             return;
@@ -230,7 +343,7 @@ private:
         PipeBarrier<PIPE_V>();
         Exp(v, v, n);
         PipeBarrier<PIPE_V>();
-        ReduceSum(s, v, b, n);
+        TileReduce<false>(s, v, n);
         PipeBarrier<PIPE_V>();
         Ln(v, s, 1);
         PipeBarrier<PIPE_V>();
@@ -239,16 +352,82 @@ private:
         Store(out, 1);
     }
 
+    // Pack a set of disjoint reduction spans into each UB row. Fill the
+    // rounded tail of every span with the neutral value for logsumexp.
+    __aicore__ inline T NegativeInfinity()
+    {
+        if constexpr (std::is_same<T, float>::value) {
+            return -kInf;
+        } else {
+            constexpr uint16_t bits = std::is_same<T, half>::value ? 0xfc00U : 0xff80U;
+            return __builtin_bit_cast(T, bits);
+        }
+    }
+
+    __aicore__ inline void ReduceGroupedRows(int64_t begin, int64_t end)
+    {
+        constexpr int align = 32 / sizeof(T);
+        const int width = static_cast<int>(innerSize);
+        const int pitch = (width + align - 1) / align * align;
+        const int packed = static_cast<int>(outerCount) * pitch;
+        if (packed > t->ubFactor) {
+            for (int64_t out = begin; out < end; ++out) ReduceRow(out);
+            return;
+        }
+        int64_t run = 1;
+        for (int i = t->rank - 1; i >= 0; --i) {
+            if (outputDims[i] <= 1) continue;
+            if (t->inputStrides[i] != run * innerSize) break;
+            run *= outputDims[i];
+        }
+        const int64_t stride = Offset(1, groupDims);
+        const bool regular = stride - width <= static_cast<int64_t>(0xffffffffU / sizeof(T)) &&
+            Offset(outerCount - 1, groupDims) == stride * (outerCount - 1);
+        const int capacity = static_cast<int>(t->ubFactor / packed);
+        const int batch = capacity < 255 ? capacity : 255;
+        const DataCopyPadExtParams<T> pad{true, 0, static_cast<uint8_t>(pitch - width), NegativeInfinity()};
+        while (begin < end) {
+            const int64_t groupLeft = run - begin % run;
+            const int64_t remaining = end - begin < groupLeft ? end - begin : groupLeft;
+            const int rows = static_cast<int>(remaining < batch ? remaining : batch);
+            const int64_t base = Offset(begin, outputDims);
+            auto copy = Params(width);
+            Fence<HardEvent::V_MTE2>();
+            if (regular && rows < outerCount) {
+                copy.blockCount = static_cast<uint16_t>(outerCount);
+                copy.srcStride = static_cast<uint32_t>((stride - width) * sizeof(T));
+                for (int row = 0; row < rows; ++row) {
+                    DataCopyPad(RowInput()[row * packed], input[base + row * innerSize], copy, pad);
+                }
+            } else {
+                copy.blockCount = static_cast<uint16_t>(rows);
+                copy.dstStride = static_cast<uint32_t>((packed - pitch) / align);
+                for (int64_t group = 0; group < outerCount; ++group) {
+                    const int64_t offset = regular ? stride * group : Offset(group, groupDims);
+                    DataCopyPad(RowInput()[group * pitch], input[base + offset], copy, pad);
+                }
+            }
+            Fence<HardEvent::MTE2_V>();
+            ComputeRowBatch(begin, rows, packed, packed);
+            begin += rows;
+        }
+    }
+
     // Pad each transferred row to one UB block boundary for vector access.
     __aicore__ inline void ReduceRowBatch(int64_t out, int rows, int n, int pitch)
     {
-        auto raw = rawIn.Get<T>();
+        auto raw = RowInput();
         const DataCopyExtParams copy{
             static_cast<uint16_t>(rows), static_cast<uint32_t>(n * sizeof(T)), 0, 0, 0};
         Fence<HardEvent::V_MTE2>();
         DataCopyPad(raw, input[out * innerSize], copy, DataCopyPadExtParams<T>{});
         Fence<HardEvent::MTE2_V>();
-        ConvertInput(rows * pitch);
+        ComputeRowBatch(out, rows, n, pitch);
+    }
+
+    __aicore__ inline void ComputeRowBatch(int64_t out, int rows, int n, int pitch)
+    {
+        ConvertRows(rows * pitch);
 
         // A short row uses one or a few masked repeats. Compute one segment
         // per row in parallel, then combine the partials as dense vectors.
@@ -302,7 +481,7 @@ private:
     {
         for (int i = 0; i < rows; ++i) {
             auto row = v[i * pitch];
-            ReduceMax(a, row, b, n);
+            TileReduce<true>(a, row, n);
             const float rowMax = ReadScalar(a);
             m.SetValue(i, rowMax);
             if ((__builtin_bit_cast(uint32_t, rowMax) & 0x7fffffffU) < 0x7f800000U) {
@@ -310,7 +489,7 @@ private:
                 PipeBarrier<PIPE_V>();
                 Exp(row, row, n);
                 PipeBarrier<PIPE_V>();
-                ReduceSum(a, row, b, n);
+                TileReduce<false>(a, row, n);
                 s.SetValue(i, ReadScalar(a));
             } else {
                 s.SetValue(i, 1.0f);
@@ -335,6 +514,130 @@ private:
         Store(out, rows);
     }
 
+    __aicore__ inline uint32_t AbsBits(float value)
+    {
+        return __builtin_bit_cast(uint32_t, value) & 0x7fffffffU;
+    }
+
+    __aicore__ inline void PrefetchLongRowTile(const LocalTensor<T>& raw, int64_t off, int n)
+    {
+        // Wait for vector reads of this slot from earlier tiles before reuse.
+        Fence<HardEvent::V_MTE2>();
+        DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+    }
+
+    // The state of a tile is (maximum, sum of exponentials relative to that
+    // maximum). Merge several states together so rescaling is a vector operation.
+    __aicore__ inline void MergeTiles(LocalTensor<float> maxima, LocalTensor<float> sums,
+        int count, float& maximum, float& sum)
+    {
+        Fence<HardEvent::S_V>();
+        TileReduce<true>(s, maxima, count);
+        maximum = ReadScalar(s);
+        sum = 0.0f;
+        if (AbsBits(maximum) >= 0x7f800000U) return;
+        Adds(maxima, maxima, -maximum, count);
+        PipeBarrier<PIPE_V>();
+        Exp(maxima, maxima, count);
+        PipeBarrier<PIPE_V>();
+        Mul(maxima, maxima, sums, count);
+        PipeBarrier<PIPE_V>();
+        TileReduce<false>(s, maxima, count);
+        sum = ReadScalar(s);
+    }
+
+    __aicore__ inline void ScanTiles(int64_t base, int64_t length, float& maximum, float& sum)
+    {
+        // v and m form a two-tile FP32 conversion area. a is the second
+        // DMA slot. s contains a scratch block followed by two state arrays.
+        constexpr int alignment = 512 / sizeof(T);
+        const int tile = static_cast<int>(t->ubFactor * (sizeof(float) / sizeof(T))) / alignment * alignment;
+        const int capacity = (static_cast<int>(t->ubFactor) - 8) / 16 * 8;
+        const LocalTensor<T> slots[] = {rawIn, a.template ReinterpretCast<T>()};
+        const auto maxima = s[8];
+        const auto sums = s[8 + capacity];
+        int active = 0;
+        int slot = 0;
+        int n = tile;
+        PrefetchLongRowTile(slots[slot], base, n);
+        for (int64_t col = 0; col < length;) {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            const int64_t next = col + n;
+            const int nextCount = static_cast<int>(length - next < tile ? length - next : tile);
+            if (nextCount > 0) PrefetchLongRowTile(slots[slot ^ 1], base + next, nextCount);
+            LocalTensor<float> values;
+            if constexpr (std::is_same<T, float>::value) {
+                values = slots[slot].template ReinterpretCast<float>();
+            } else {
+                ConvertInput(slots[slot], n);
+                values = v;
+            }
+            TileReduce<true>(s, values, n);
+            const float tileMax = ReadScalar(s);
+            float tileSum = 0.0f;
+            if (AbsBits(tileMax) < 0x7f800000U) {
+                Adds(v, values, -tileMax, n);
+                PipeBarrier<PIPE_V>();
+                Exp(v, v, n);
+                PipeBarrier<PIPE_V>();
+                TileReduce<false>(s, v, n);
+                tileSum = ReadScalar(s);
+            }
+            maxima.SetValue(active, tileMax);
+            sums.SetValue(active, tileSum);
+            ++active;
+            if (active == capacity && nextCount > 0) {
+                MergeTiles(maxima, sums, active, maximum, sum);
+                maxima.SetValue(0, maximum);
+                sums.SetValue(0, sum);
+                active = 1;
+            }
+            slot ^= 1;
+            col = next;
+            n = nextCount;
+        }
+        MergeTiles(maxima, sums, active, maximum, sum);
+    }
+
+    __aicore__ inline void ReduceRange(int64_t base, int64_t length, float& maximum, float& sum)
+    {
+        if (length > 2 * t->ubFactor) {
+            ScanTiles(base, length, maximum, sum);
+            return;
+        }
+        const int n = static_cast<int>(length);
+        Load(base, n);
+        TileReduce<true>(a, v, n);
+        maximum = ReadScalar(a);
+        sum = 0.0f;
+        if (AbsBits(maximum) >= 0x7f800000U) return;
+        Adds(v, v, -maximum, n);
+        PipeBarrier<PIPE_V>();
+        Exp(v, v, n);
+        PipeBarrier<PIPE_V>();
+        TileReduce<false>(s, v, n);
+        sum = ReadScalar(s);
+    }
+
+    __aicore__ inline void ReduceLongRow(int64_t out)
+    {
+        float maximum;
+        float sum;
+        ScanTiles(out * innerSize, innerSize, maximum, sum);
+        if (AbsBits(maximum) >= 0x7f800000U) {
+            StoreRowValue(out, maximum);
+            return;
+        }
+        Duplicate(v, sum, 1);
+        PipeBarrier<PIPE_V>();
+        Ln(v, v, 1);
+        PipeBarrier<PIPE_V>();
+        Adds(v, v, maximum, 1);
+        PipeBarrier<PIPE_V>();
+        Store(out, 1);
+    }
+
     __aicore__ inline void ReduceRow(int64_t out)
     {
         const int64_t base = Offset(out, outputDims);
@@ -344,8 +647,8 @@ private:
             for (int64_t col = 0; col < innerSize; col += t->ubFactor) {
                 const int n = Tile(innerSize - col);
                 Load(row + col, n);
-                // FP32 ReduceMax on 910B propagates any NaN in the tile.
-                ReduceMax(m, v, b, n);
+                // A NaN in any tile takes precedence over a positive infinity.
+                TileReduce<true>(m, v, n);
                 const float tileMax = ReadScalar(m);
                 if ((__builtin_bit_cast(uint32_t, tileMax) & 0x7fffffffU) > 0x7f800000U) {
                     StoreRowValue(out, tileMax);
@@ -371,7 +674,7 @@ private:
                 PipeBarrier<PIPE_V>();
                 Exp(v, v, n);
                 PipeBarrier<PIPE_V>();
-                ReduceSum(s, v, b, n);
+                TileReduce<false>(s, v, n);
                 // Positive residual stores the mass lost in the preceding rounded addition.
                 const volatile float term = ReadScalar(s) + residual;
                 const volatile float next = sum + term;
@@ -400,9 +703,8 @@ private:
         }
     }
 
-    __aicore__ inline void LoadColumnBatch(int64_t off, int n, int pitch, int rows)
+    __aicore__ inline void CopyColumns(LocalTensor<T> raw, int64_t off, int n, int pitch, int rows)
     {
-        auto raw = rawIn.Get<T>();
         auto copy = Params(n);
         if (rows > 1) {
             if (columnStride == n && pitch == n) {
@@ -412,20 +714,18 @@ private:
                 copy.srcStride = static_cast<uint32_t>((columnStride - n) * sizeof(T));
             }
         }
-        Fence<HardEvent::V_MTE2>();
         DataCopyPad(raw, input[off], copy, DataCopyPadExtParams<T>{});
-        Fence<HardEvent::MTE2_V>();
     }
 
     // Repeat the same maximum vector across rows. For wide rows it costs
     // fewer instructions to subtract one whole row at a time.
-    __aicore__ inline void ShiftColumns(int rows, int pitch, int n)
+    __aicore__ inline void ShiftColumns(int rows, int pitch, int n, const LocalTensor<float>& shift)
     {
         constexpr int width = 256 / sizeof(float);
         constexpr int block = 32 / sizeof(float);
         if (pitch / block > 255 || (n + width - 1) / width > rows) {
             for (int i = 0; i < rows; ++i) {
-                Sub(v[i * pitch], v[i * pitch], m, n);
+                Sub(v[i * pitch], v[i * pitch], shift, n);
             }
         } else {
             const uint8_t step = static_cast<uint8_t>(pitch / block);
@@ -435,7 +735,7 @@ private:
                 for (int col = 0; col < n; col += width) {
                     const int valid = n - col < width ? n - col : width;
                     auto dst = v[first * pitch + col];
-                    Sub(dst, dst, m[col], valid, static_cast<uint8_t>(count), subtract);
+                    Sub(dst, dst, shift[col], valid, static_cast<uint8_t>(count), subtract);
                 }
             }
         }
@@ -469,9 +769,13 @@ private:
             for (int64_t first = 0; first < columnRows; first += rowsPerCopy) {
                 const int64_t left = columnRows - first;
                 const int rows = static_cast<int>(left < rowsPerCopy ? left : rowsPerCopy);
-                if (FindMax || !reuseRaw) LoadColumnBatch(runBase + first * columnStride, n, pitch, rows);
-                ConvertInput(rows * pitch);
-                if constexpr (!FindMax) ShiftColumns(rows, pitch, n);
+                if (FindMax || !reuseRaw) {
+                    Fence<HardEvent::V_MTE2>();
+                    CopyColumns(rawIn, runBase + first * columnStride, n, pitch, rows);
+                    Fence<HardEvent::MTE2_V>();
+                }
+                ConvertInput(rawIn, rows * pitch);
+                if constexpr (!FindMax) ShiftColumns(rows, pitch, n, m);
                 FoldColumns<FindMax>(rows, pitch);
 
                 if constexpr (FindMax) {
@@ -498,6 +802,77 @@ private:
         }
     }
 
+    // A batch either contains whole runs, or stops at the end of one run.
+    // Limit rescalings per output and use compensated summation for longer chains.
+    __aicore__ inline bool CanStreamColumns(int capacity)
+    {
+        constexpr int64_t maxBatches = 32;
+        if (reduceCount > maxBatches * capacity) return false;
+        if (columnRows == reduceCount) return true;
+        const int64_t runs = reduceCount / columnRows;
+        if (columnRows >= capacity) {
+            const int64_t batchesPerRun = 1 + (columnRows - 1) / capacity;
+            return runs * batchesPerRun <= maxBatches;
+        }
+        return runs <= maxBatches * (capacity / columnRows);
+    }
+
+    // rawIn and v each hold two tiles. Keep the running maximum in a
+    // because the column fold may overwrite the adjacent scratch area m.
+    __aicore__ inline void StreamColumns(int64_t base, int64_t out, int n, int pitch, int capacity)
+    {
+        const int batch = columnRows < capacity ?
+            static_cast<int>(capacity / columnRows * columnRows) : capacity;
+        for (int64_t first = 0; first < reduceCount;) {
+            int64_t left = reduceCount - first;
+            if (columnRows >= capacity && columnRows < reduceCount) {
+                left = columnRows - first % columnRows;
+            }
+            const int rows = static_cast<int>(left < batch ? left : batch);
+            Fence<HardEvent::V_MTE2>();
+            if (columnRows >= capacity) {
+                const int64_t offset = columnRows == reduceCount ?
+                    first * columnStride : Offset(first, reduceDims);
+                CopyColumns(rawIn, base + offset, n, pitch, rows);
+            } else {
+                for (int i = 0; i < rows; i += static_cast<int>(columnRows)) {
+                    CopyColumns(rawIn[i * pitch], base + Offset(first + i, reduceDims),
+                        n, pitch, static_cast<int>(columnRows));
+                }
+            }
+            Fence<HardEvent::MTE2_V>();
+            ConvertInput(rawIn, rows * pitch);
+            FoldColumns<true>(rows, pitch);
+            if (first != 0) {
+                Max(v, v, a, n);
+                PipeBarrier<PIPE_V>();
+            }
+            // A prefix of only -infinity must contribute zero when a later
+            // batch is finite. Clamp the shift in b, preserving the true max.
+            Maxs(b, v, -__FLT_MAX__, n);
+            PipeBarrier<PIPE_V>();
+            if (first != 0) {
+                Sub(m, a, b, n);
+                PipeBarrier<PIPE_V>();
+                Exp(m, m, n);
+                PipeBarrier<PIPE_V>();
+                Mul(s, s, m, n);
+            }
+            Muls(a, v, 1.0f, n);
+            PipeBarrier<PIPE_V>();
+            ConvertInput(rawIn, rows * pitch);
+            ShiftColumns(rows, pitch, n, b);
+            FoldColumns<false>(rows, pitch);
+            if (first == 0) Muls(s, v, 1.0f, n);
+            else Add(s, s, v, n);
+            PipeBarrier<PIPE_V>();
+            first += rows;
+        }
+        Muls(m, a, 1.0f, n);
+        PipeBarrier<PIPE_V>();
+        FinishBatch(out, n);
+    }
+
     // Consecutive lanes are independent outputs with a common reduction schedule.
     __aicore__ inline void ReduceColumns(int64_t base, int64_t out, int n)
     {
@@ -510,6 +885,11 @@ private:
         const int64_t rowsPerCopy = columnStride - n > maxSourceGap ? 1 :
             (capacity < maxBurstCount ? capacity : maxBurstCount);
         const bool reuseRaw = columnRows == reduceCount && reduceCount <= rowsPerCopy;
+        const int streamRows = static_cast<int>(2 * t->ubFactor / pitch);
+        if (!reuseRaw && columnStride - n <= maxSourceGap && CanStreamColumns(streamRows)) {
+            StreamColumns(base, out, n, pitch, streamRows);
+            return;
+        }
         ColumnPass<true>(base, n, pitch, rowsPerCopy, false);
         if (!reuseRaw) {
             Duplicate(s, 0.0f, n);
@@ -535,8 +915,7 @@ private:
     int64_t columnStride = 0;
     bool lastAxisReduced = false;
     const ReduceLogSumExpTilingData* t;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> rawIn, rawOut, fp;
+    LocalTensor<T> rawIn, rawOut;
     GlobalTensor<T> input, output;
     LocalTensor<float> v, m, s, a, b;
     LocalTensor<uint8_t> finite;
