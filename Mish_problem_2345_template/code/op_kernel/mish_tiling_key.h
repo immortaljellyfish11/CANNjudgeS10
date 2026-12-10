@@ -1,21 +1,15 @@
-/*!
- * \file mish_tiling_key.h
- * \brief Tiling 模板参数定义
- */
-
-#ifndef __MISH_TILING_KEY_H__
-#define __MISH_TILING_KEY_H__
+#ifndef MISH_TILING_KEY_H
+#define MISH_TILING_KEY_H
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
-#define MISH_TPL_SCH_MODE_0 0
-#define MISH_TPL_SCH_MODE_1 1
+#define MISH_FP16 0
+#define MISH_FP32 1
+#define MISH_BF16 2
 
-ASCENDC_TPL_ARGS_DECL(
-    Mish,
-    ASCENDC_TPL_UINT_DECL(schMode, 1, ASCENDC_TPL_UI_LIST, MISH_TPL_SCH_MODE_0, MISH_TPL_SCH_MODE_1));
-
+ASCENDC_TPL_ARGS_DECL(Mish,
+    ASCENDC_TPL_UINT_DECL(schMode, 2, ASCENDC_TPL_UI_LIST, MISH_FP16, MISH_FP32, MISH_BF16));
 ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
-    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST, MISH_TPL_SCH_MODE_0, MISH_TPL_SCH_MODE_1)));
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST, MISH_FP16, MISH_FP32, MISH_BF16)));
 
 #endif

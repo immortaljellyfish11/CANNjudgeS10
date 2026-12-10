@@ -28,12 +28,10 @@ struct MishTestParam {
     uint64_t tilingDataMaxSize;
 };
 
-// TODO: 以下期望值基于初始模板实现，修改 tiling 逻辑后请更新：
-//   expectTilingKey:  参考 op_kernel/mish_tiling_key.h 和 op_host/mish_tiling.cpp 中 tilingKey 的逻辑
-//   expectTilingData: 参考 op_host/mish_tiling.cpp 中 TilingData 各字段的赋值
-//   expectWorkspaces: 参考 op_host/mish_tiling.cpp 中 GetWorkspaceSize 的逻辑
 static MishTestParam testCases[] = {
-    {"mish_0", {1}, ge::DT_FLOAT16, ge::FORMAT_ND, {1}, ge::DT_FLOAT16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 0UL, "0 1 0 ", {0}, 64, 262144, 4096},
+    {"mish_0", {1}, ge::DT_FLOAT16, ge::FORMAT_ND, {1}, ge::DT_FLOAT16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 0UL, "1 64 64 ", {0}, 64, 262144, 4096},
+    {"bf16_tail", {257}, ge::DT_BF16, ge::FORMAT_ND, {257}, ge::DT_BF16, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 2UL, "257 192 192 ", {0}, 64, 262144, 4096},
+    {"fp32_max_size", {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, {int64_t{1} << 31}, ge::DT_FLOAT, ge::FORMAT_ND, "Ascend910B", ge::GRAPH_SUCCESS, 1UL, "2147483648 33554432 4096 ", {0}, 64, 262144, 4096},
 };
 
 class MishTilingTest : public testing::TestWithParam<MishTestParam> {
