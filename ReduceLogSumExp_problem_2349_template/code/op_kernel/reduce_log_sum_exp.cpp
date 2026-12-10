@@ -5,9 +5,16 @@ __global__ __aicore__ void reduce_log_sum_exp(GM_ADDR x, GM_ADDR axes, GM_ADDR y
 {
     REGISTER_TILING_DEFAULT(ReduceLogSumExpTilingData);
     GET_TILING_DATA_WITH_STRUCT(ReduceLogSumExpTilingData, data, tiling);
-    using T = typename std::conditional<schMode == REDUCELOGSUMEXP_TPL_SCH_MODE_FP32, float,
-        typename std::conditional<schMode == REDUCELOGSUMEXP_TPL_SCH_MODE_FP16, half, bfloat16_t>::type>::type;
+    constexpr bool kParallel = schMode == REDUCELOGSUMEXP_TPL_PARALLEL_FP16 ||
+        schMode == REDUCELOGSUMEXP_TPL_PARALLEL_FP32 || schMode == REDUCELOGSUMEXP_TPL_PARALLEL_BF16;
+    constexpr bool kFloat = schMode == REDUCELOGSUMEXP_TPL_SCH_MODE_FP32 || schMode == REDUCELOGSUMEXP_TPL_PARALLEL_FP32;
+    constexpr bool kHalf = schMode == REDUCELOGSUMEXP_TPL_SCH_MODE_FP16 || schMode == REDUCELOGSUMEXP_TPL_PARALLEL_FP16;
+    using T = std::conditional_t<kFloat, float, std::conditional_t<kHalf, half, bfloat16_t>>;
     NsReduceLogSumExp::ReduceLogSumExp<T> op;
-    op.Init(x, axes, y, &data);
-    op.Process();
+    op.template Init<kParallel>(x, axes, y, &data);
+    if constexpr (kParallel) {
+        op.ProcessParallel(axes, workspace);
+    } else {
+        op.Process();
+    }
 }

@@ -22,6 +22,7 @@ constexpr int64_t kReserveUbBytes = 32 * 1024;
 constexpr int64_t kMinUbFactor = 256;
 constexpr int64_t kMaxUbFactor = 16384;
 constexpr int64_t kVectorAlign = 64;
+constexpr int64_t kParallelElementsPerCore = 4096;
 
 static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, uint32_t& aivCores)
 {
@@ -111,14 +112,30 @@ static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
     // Limit launches for short inputs. The kernel partitions the actual output by whole GM blocks.
     const int64_t workCores = std::max<int64_t>(1, tiling->inputCount / 1024);
     const int64_t outCores = std::max<int64_t>(1, tiling->outputCapacity / (32 / typeSize));
-    context->SetBlockDim(static_cast<uint32_t>(
-        std::min<int64_t>(tiling->aivCores, std::min(workCores, outCores))));
+    uint32_t blockDim = static_cast<uint32_t>(
+        std::min<int64_t>(tiling->aivCores, std::min(workCores, outCores)));
+    constexpr int64_t slotElements = REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES / sizeof(float);
+    if (tiling->outputCapacity == 1 && tiling->inputCount > 4 * tiling->ubFactor) {
+        const int64_t usefulCores = 1 + (tiling->inputCount - 1) / kParallelElementsPerCore;
+        blockDim = static_cast<uint32_t>(
+            std::min<int64_t>({tiling->aivCores, usefulCores, tiling->ubFactor / slotElements}));
+    }
+    context->SetBlockDim(blockDim);
 
-    uint64_t tilingKey = REDUCELOGSUMEXP_TPL_SCH_MODE_FP32;
+    // A single output means all non-unit input dimensions belong to the reduction.
+    const bool parallel = tiling->outputCapacity == 1 && blockDim > 1;
+    if (parallel) {
+        OP_CHECK_IF(context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
+            OP_LOGE(context, "failed to set batch schedule mode"), return ge::GRAPH_FAILED);
+        platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+        workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() + 2 * blockDim * REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES;
+    }
+
+    uint64_t tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_FP32 : REDUCELOGSUMEXP_TPL_SCH_MODE_FP32;
     if (dataType == ge::DT_FLOAT16) {
-        tilingKey = REDUCELOGSUMEXP_TPL_SCH_MODE_FP16;
+        tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_FP16 : REDUCELOGSUMEXP_TPL_SCH_MODE_FP16;
     } else if (dataType == ge::DT_BF16) {
-        tilingKey = REDUCELOGSUMEXP_TPL_SCH_MODE_BF16;
+        tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_BF16 : REDUCELOGSUMEXP_TPL_SCH_MODE_BF16;
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(tilingKey));
     return ge::GRAPH_SUCCESS;
