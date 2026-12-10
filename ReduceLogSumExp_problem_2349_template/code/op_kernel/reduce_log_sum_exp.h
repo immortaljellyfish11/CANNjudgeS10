@@ -112,6 +112,122 @@ public:
         }
     }
 
+    __aicore__ inline void ProcessColumnSlices(GM_ADDR axes, GM_ADDR workspace)
+    {
+        constexpr int align = 32 / sizeof(T);
+        constexpr int stateAlign = 32 / sizeof(float);
+        const int cores = GetBlockNum();
+        const int id = GetBlockIdx();
+        const int n = static_cast<int>(t->outputCapacity);
+        const int pitch = (n + align - 1) / align * align;
+        const int stride = (n + stateAlign - 1) / stateAlign * stateAlign;
+        const int plane = cores * stride;
+        const int64_t perCore = t->inputDims[0] / cores;
+        const int extra = static_cast<int>(t->inputDims[0] % cores);
+        const int64_t first = id * perCore + (id < extra ? id : extra);
+        const int64_t rows = perCore + (id < extra);
+        // Keep one FP32 state per column for the entire core. Balance the
+        // minimum number of batches rather than leaving a tiny final DMA.
+        const int fit = static_cast<int>(2 * t->ubFactor / pitch);
+        const int capacity = fit < REDUCE_LOG_SUM_EXP_MAX_DMA_ROWS ? fit : REDUCE_LOG_SUM_EXP_MAX_DMA_ROWS;
+        const int64_t batches = 1 + (rows - 1) / capacity;
+        const int batchRows = static_cast<int>(1 + (rows - 1) / batches);
+        columnStride = n;
+        Duplicate(a, -kInf, stride);
+        Duplicate(s, 0.0f, stride);
+        PipeBarrier<PIPE_V>();
+        if (batches > REDUCE_LOG_SUM_EXP_MAX_STREAM_BATCHES) {
+            FixedColumnState(first * n, rows, n, pitch, stride, batchRows);
+        } else {
+            StreamColumns<true>(first * n, 0, n, pitch, batchRows, rows);
+        }
+
+        GlobalTensor<float> partials;
+        partials.SetGlobalBuffer((__gm__ float*)GetUserWorkspace(workspace));
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(partials[id * stride], a, stride);
+        DataCopy(partials[plane + id * stride], s, stride);
+        PipeBarrier<PIPE_MTE3>();
+        CrossCoreSetFlag<0, PIPE_MTE3>(8);
+        CrossCoreWaitFlag<0, PIPE_S>(8);
+        if (id != 0 || !ConfigureReduction(axes)) return;
+        Fence<HardEvent::S_MTE2>();
+        DataCopy(a, partials, plane);
+        DataCopy(b, partials[plane], plane);
+        Fence<HardEvent::MTE2_V>();
+
+        // Rescale each partial sum to the global per-column maximum.
+        Muls(v, a, 1.0f, plane);
+        PipeBarrier<PIPE_V>();
+        FoldColumns<true>(cores, stride);
+        Muls(m, v, 1.0f, n);
+        PipeBarrier<PIPE_V>();
+        Muls(v, a, 1.0f, plane);
+        PipeBarrier<PIPE_V>();
+        ShiftColumns(cores, stride, n, m);
+        Mul(v, v, b, plane);
+        PipeBarrier<PIPE_V>();
+        FoldColumns<false>(cores, stride);
+        Muls(s, v, 1.0f, n);
+        PipeBarrier<PIPE_V>();
+        FinishBatch(0, n);
+    }
+
+    __aicore__ inline void ProcessRows(GM_ADDR axes, GM_ADDR workspace)
+    {
+        constexpr uint32_t slot = REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES / sizeof(float);
+        const int id = GetBlockIdx();
+        const int cores = GetBlockNum();
+        const int rows = static_cast<int>(t->outputCapacity);
+        const int perCore = rows / cores;
+        const int extra = rows % cores;
+        const int first = id * perCore + (id < extra ? id : extra);
+        const int count = perCore + (id < extra);
+        const int64_t width = t->inputDims[t->rank - 1];
+        // The row reducer uses only the prefix of b. Keep complete 32-byte
+        // slots after it until all local rows can be sent in a single DMA.
+        LocalTensor<float> local = b[REDUCE_LOG_SUM_EXP_ROW_SCRATCH];
+        Duplicate(local, 0.0f, count * slot);
+        PipeBarrier<PIPE_V>();
+        for (int i = 0; i < count; ++i) {
+            float maximum;
+            float sum;
+            ReduceRange((first + i) * width, width, maximum, sum);
+            auto result = local[i * slot];
+            if (AbsBits(maximum) >= 0x7f800000U) {
+                Duplicate(result, maximum, 1);
+            } else {
+                Duplicate(result, sum, 1);
+                PipeBarrier<PIPE_V>();
+                Ln(result, result, 1);
+                PipeBarrier<PIPE_V>();
+                Adds(result, result, maximum, 1);
+            }
+        }
+
+        GlobalTensor<float> results;
+        results.SetGlobalBuffer((__gm__ float*)GetUserWorkspace(workspace));
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(results[first * slot], local, count * slot);
+        PipeBarrier<PIPE_MTE3>();
+        CrossCoreSetFlag<0, PIPE_MTE3>(8);
+        CrossCoreWaitFlag<0, PIPE_S>(8);
+        if (id != 0 || !ConfigureReduction(axes)) return;
+        Fence<HardEvent::S_MTE2>();
+        DataCopy(m, results, rows * slot);
+        Fence<HardEvent::MTE2_V>();
+        // Each slot has one value and seven zeros. Emit one value per repeat.
+        // The repeat count is eight bits. Keep the next destination
+        // 32-byte aligned by packing a multiple of eight outputs at a time.
+        constexpr int group = 248;
+        for (int start = 0; start < rows; start += group) {
+            const int number = rows - start < group ? rows - start : group;
+            WholeReduceSum(v[start], m[start * slot], slot, static_cast<uint8_t>(number), 1, 1, 1);
+        }
+        PipeBarrier<PIPE_V>();
+        Store(0, rows);
+    }
+
     __aicore__ inline void ProcessParallel(GM_ADDR axes, GM_ADDR workspace)
     {
         constexpr int64_t align = 512 / sizeof(T);
@@ -802,11 +918,55 @@ private:
         }
     }
 
+    // Very long streams use one maximum for the entire core. The first
+    // pass fixes that scale so rounding in repeated rescalings cannot build up.
+    __aicore__ inline void FixedColumnState(int64_t base, int64_t rows, int n,
+        int pitch, int stride, int batchRows)
+    {
+        auto shift = s[stride];
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                // Preserve the original a for output. A core containing
+                // only negative infinities must contribute exactly zero.
+                Maxs(shift, a, -__FLT_MAX__, n);
+                Duplicate(b, 0.0f, stride);
+                PipeBarrier<PIPE_V>();
+            }
+            for (int64_t first = 0; first < rows;) {
+                const int count = static_cast<int>(rows - first < batchRows ? rows - first : batchRows);
+                Fence<HardEvent::V_MTE2>();
+                CopyColumns(rawIn, base + first * columnStride, n, pitch, count);
+                Fence<HardEvent::MTE2_V>();
+                ConvertInput(rawIn, count * pitch);
+                if (pass == 0) {
+                    FoldColumns<true>(count, pitch);
+                    Max(a, a, v, n);
+                } else {
+                    ShiftColumns(count, pitch, n, shift);
+                    FoldColumns<false>(count, pitch);
+                    // The fold has released m, the upper half of v.
+                    Add(v, v, b, n);
+                    PipeBarrier<PIPE_V>();
+                    Add(m, s, v, n);
+                    PipeBarrier<PIPE_V>();
+                    Sub(b, m, s, n);
+                    PipeBarrier<PIPE_V>();
+                    Sub(b, v, b, n);
+                    Muls(s, m, 1.0f, n);
+                }
+                PipeBarrier<PIPE_V>();
+                first += count;
+            }
+        }
+        Add(s, s, b, n);
+        PipeBarrier<PIPE_V>();
+    }
+
     // A batch either contains whole runs, or stops at the end of one run.
     // Limit rescalings per output and use compensated summation for longer chains.
     __aicore__ inline bool CanStreamColumns(int capacity)
     {
-        constexpr int64_t maxBatches = 32;
+        constexpr int64_t maxBatches = REDUCE_LOG_SUM_EXP_MAX_STREAM_BATCHES;
         if (reduceCount > maxBatches * capacity) return false;
         if (columnRows == reduceCount) return true;
         const int64_t runs = reduceCount / columnRows;
@@ -819,25 +979,29 @@ private:
 
     // rawIn and v each hold two tiles. Keep the running maximum in a
     // because the column fold may overwrite the adjacent scratch area m.
-    __aicore__ inline void StreamColumns(int64_t base, int64_t out, int n, int pitch, int capacity)
+    template <bool Partial = false>
+    __aicore__ inline void StreamColumns(int64_t base, int64_t out, int n, int pitch, int capacity,
+        int64_t localRows = 0)
     {
-        const int batch = columnRows < capacity ?
-            static_cast<int>(capacity / columnRows * columnRows) : capacity;
-        for (int64_t first = 0; first < reduceCount;) {
-            int64_t left = reduceCount - first;
-            if (columnRows >= capacity && columnRows < reduceCount) {
-                left = columnRows - first % columnRows;
+        const int64_t total = Partial ? localRows : reduceCount;
+        const int64_t runLength = Partial ? localRows : columnRows;
+        const int batch = runLength < capacity ?
+            static_cast<int>(capacity / runLength * runLength) : capacity;
+        for (int64_t first = 0; first < total;) {
+            int64_t left = total - first;
+            if (runLength >= capacity && runLength < total) {
+                left = runLength - first % runLength;
             }
             const int rows = static_cast<int>(left < batch ? left : batch);
             Fence<HardEvent::V_MTE2>();
-            if (columnRows >= capacity) {
-                const int64_t offset = columnRows == reduceCount ?
+            if (runLength >= capacity) {
+                const int64_t offset = runLength == total ?
                     first * columnStride : Offset(first, reduceDims);
                 CopyColumns(rawIn, base + offset, n, pitch, rows);
             } else {
-                for (int i = 0; i < rows; i += static_cast<int>(columnRows)) {
+                for (int i = 0; i < rows; i += static_cast<int>(runLength)) {
                     CopyColumns(rawIn[i * pitch], base + Offset(first + i, reduceDims),
-                        n, pitch, static_cast<int>(columnRows));
+                        n, pitch, static_cast<int>(runLength));
                 }
             }
             Fence<HardEvent::MTE2_V>();
@@ -868,9 +1032,11 @@ private:
             PipeBarrier<PIPE_V>();
             first += rows;
         }
-        Muls(m, a, 1.0f, n);
-        PipeBarrier<PIPE_V>();
-        FinishBatch(out, n);
+        if constexpr (!Partial) {
+            Muls(m, a, 1.0f, n);
+            PipeBarrier<PIPE_V>();
+            FinishBatch(out, n);
+        }
     }
 
     // Consecutive lanes are independent outputs with a common reduction schedule.
@@ -879,13 +1045,14 @@ private:
         // Each GM burst takes n elements and occupies a whole number of 32-byte UB blocks.
         constexpr int align = 32 / sizeof(T);
         constexpr int64_t maxSourceGap = 0xffffffffULL / sizeof(T);
-        constexpr int64_t maxBurstCount = 4095;
+        constexpr int64_t maxBurstCount = REDUCE_LOG_SUM_EXP_MAX_DMA_ROWS;
         const int pitch = (n + align - 1) / align * align;
         const int64_t capacity = t->ubFactor / pitch;
         const int64_t rowsPerCopy = columnStride - n > maxSourceGap ? 1 :
             (capacity < maxBurstCount ? capacity : maxBurstCount);
         const bool reuseRaw = columnRows == reduceCount && reduceCount <= rowsPerCopy;
-        const int streamRows = static_cast<int>(2 * t->ubFactor / pitch);
+        const int fit = static_cast<int>(2 * t->ubFactor / pitch);
+        const int streamRows = fit < maxBurstCount ? fit : static_cast<int>(maxBurstCount);
         if (!reuseRaw && columnStride - n <= maxSourceGap && CanStreamColumns(streamRows)) {
             StreamColumns(base, out, n, pitch, streamRows);
             return;

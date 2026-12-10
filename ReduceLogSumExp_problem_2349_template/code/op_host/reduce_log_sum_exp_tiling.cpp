@@ -54,6 +54,22 @@ static int64_t AlignDown(const int64_t value, const int64_t align)
     return value / align * align;
 }
 
+// Estimate the serial work removed from the busiest core. Costs are
+// calibrated in input elements on A2 so all terms share the same units.
+static bool ShouldSplitRows(int64_t rows, int64_t width, int64_t typeSize, uint32_t baseCores, int64_t rowCores)
+{
+    constexpr int64_t mergeCost = 13 * 1024;
+    constexpr int64_t extraCoreCost = 512;
+    constexpr int64_t rowSetupCost = 1024;
+    const int64_t alignment = 32 / typeSize;
+    // Eligible inputs have enough work to launch one core per full output
+    // block. The final core also owns all remaining unaligned rows.
+    const int64_t peakRows = rows < alignment ? rows : alignment + rows % alignment;
+    const int64_t savedRows = peakRows - (1 + (rows - 1) / rowCores);
+    const int64_t required = mergeCost + (rowCores - baseCores) * extraCoreCost - savedRows * rowSetupCost;
+    return savedRows * width >= required;
+}
+
 static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
 {
     uint64_t ubSize = 0;
@@ -120,15 +136,47 @@ static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
         blockDim = static_cast<uint32_t>(
             std::min<int64_t>({tiling->aivCores, usefulCores, tiling->ubFactor / slotElements}));
     }
+    // A dimension larger than the output cannot be retained. When the
+    // preceding dimensions already account for every output, each row is
+    // independent, even though axes is a runtime tensor.
+    const int64_t outputs = tiling->outputCapacity;
+    const int64_t rowWidth = rank == 0 ? 1 : tiling->inputDims[rank - 1];
+    const int64_t rowCores = std::min<int64_t>(outputs, tiling->aivCores);
+    const bool splitRows = rowCores > blockDim && rowWidth >= 2048 && rowWidth > outputs &&
+        tiling->inputCount / rowWidth == outputs && outputs <= tiling->ubFactor / slotElements &&
+        REDUCE_LOG_SUM_EXP_ROW_SCRATCH + (1 + (outputs - 1) / rowCores) * slotElements <= tiling->ubFactor &&
+        ShouldSplitRows(outputs, rowWidth, typeSize, blockDim, rowCores);
+    if (splitRows) blockDim = static_cast<uint32_t>(rowCores);
+    // With one axis and unequal dimensions, a matrix retaining its width
+    // necessarily reduces across rows. Bound both the local tile and the
+    // packed FP32 states read by the merging core before enabling this path.
+    const int64_t cores = tiling->aivCores;
+    // A whole DMA block per row makes the original column partition
+    // cheaper. Amortize the barrier over more rows in that case.
+    const int64_t elementsPerBlock = 32 / typeSize;
+    const int64_t minRowsPerCore = outputs <= elementsPerBlock ? 128 :
+        (outputs % elementsPerBlock == 0 ? 64 : 24);
+    bool splitColumns = false;
+    int64_t statePitch = 0;
+    if (rank == 2 && axesSize == 1 && outputs == rowWidth && outputs > 1 &&
+        outputs <= tiling->ubFactor / cores && tiling->inputDims[0] > outputs &&
+        tiling->inputDims[0] >= minRowsPerCore * cores && blockDim < cores) {
+        // Long streams keep the sum and a fixed shift in two aligned
+        // segments. The cross-core planes still hold only the max and sum.
+        statePitch = (outputs + slotElements - 1) / slotElements * slotElements;
+        splitColumns = statePitch * cores <= tiling->ubFactor && 2 * statePitch <= tiling->ubFactor;
+        if (splitColumns) blockDim = tiling->aivCores;
+    }
     context->SetBlockDim(blockDim);
-
-    // A single output means all non-unit input dimensions belong to the reduction.
-    const bool parallel = tiling->outputCapacity == 1 && blockDim > 1;
+    const bool parallel = splitColumns || splitRows || (outputs == 1 && blockDim > 1);
     if (parallel) {
         OP_CHECK_IF(context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
             OP_LOGE(context, "failed to set batch schedule mode"), return ge::GRAPH_FAILED);
         platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-        workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() + 2 * blockDim * REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES;
+        const uint32_t planes = splitRows ? 1 : 2;
+        const int64_t slotBytes = splitColumns ? statePitch * sizeof(float) : REDUCE_LOG_SUM_EXP_PARTIAL_SLOT_BYTES;
+        const int64_t slots = splitRows ? outputs : blockDim;
+        workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() + planes * slots * slotBytes;
     }
 
     uint64_t tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_FP32 : REDUCELOGSUMEXP_TPL_SCH_MODE_FP32;
@@ -136,6 +184,16 @@ static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
         tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_FP16 : REDUCELOGSUMEXP_TPL_SCH_MODE_FP16;
     } else if (dataType == ge::DT_BF16) {
         tilingKey = parallel ? REDUCELOGSUMEXP_TPL_PARALLEL_BF16 : REDUCELOGSUMEXP_TPL_SCH_MODE_BF16;
+    }
+    if (splitRows) {
+        tilingKey = REDUCELOGSUMEXP_TPL_ROWS_FP32;
+        if (dataType == ge::DT_FLOAT16) tilingKey = REDUCELOGSUMEXP_TPL_ROWS_FP16;
+        if (dataType == ge::DT_BF16) tilingKey = REDUCELOGSUMEXP_TPL_ROWS_BF16;
+    }
+    if (splitColumns) {
+        tilingKey = REDUCELOGSUMEXP_TPL_COLS_FP32;
+        if (dataType == ge::DT_FLOAT16) tilingKey = REDUCELOGSUMEXP_TPL_COLS_FP16;
+        if (dataType == ge::DT_BF16) tilingKey = REDUCELOGSUMEXP_TPL_COLS_BF16;
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(tilingKey));
     return ge::GRAPH_SUCCESS;
