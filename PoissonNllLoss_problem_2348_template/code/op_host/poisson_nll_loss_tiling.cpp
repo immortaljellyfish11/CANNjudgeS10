@@ -23,8 +23,9 @@ constexpr int64_t kReserveUbBytes = 32 * 1024;
 constexpr int64_t kMinUbFactor = 256;
 constexpr int64_t kMaxUbFactor = 16384;
 constexpr int64_t kVectorAlign = 64;
-constexpr int64_t kNoneElementsPerCore = 2048;
-constexpr int64_t kReductionElementsPerCore = 4096;
+// Balance per-core work (N / blocks) against the cost of scheduling more blocks.
+constexpr int64_t kElementwiseGrain = 1024;
+constexpr int64_t kReductionGrain = 512;
 
 static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, uint32_t& aivCores)
 {
@@ -73,14 +74,18 @@ static int32_t ParseReduction(const char* reduction)
     return -1;
 }
 
-static uint32_t ChooseBlockDim(int64_t totalNum, int32_t reduction, int64_t ubFactor, uint32_t aivCores)
+static uint32_t ChooseBlockDim(
+    int64_t totalNum, int32_t reduction, bool full, int64_t ubFactor, uint32_t aivCores)
 {
-    if (reduction != POISSON_REDUCTION_NONE && totalNum <= 2 * ubFactor) {
+    const bool isNone = reduction == POISSON_REDUCTION_NONE;
+    const int64_t singleCoreLimit = full ? ubFactor : 2 * ubFactor;
+    if (!isNone && totalNum <= singleCoreLimit) {
         return 1;
     }
-    const int64_t elementsPerCore = reduction == POISSON_REDUCTION_NONE ? kNoneElementsPerCore : kReductionElementsPerCore;
-    const int64_t usefulCores = (totalNum + elementsPerCore - 1) / elementsPerCore;
-    return static_cast<uint32_t>(std::min<int64_t>(aivCores, usefulCores));
+    const int64_t grain = (isNone ? kElementwiseGrain : kReductionGrain) / (full ? 2 : 1);
+    const int64_t balanced = static_cast<int64_t>(std::ceil(std::sqrt(static_cast<double>(totalNum) / grain)));
+    const int64_t tiles = (totalNum + ubFactor - 1) / ubFactor;
+    return static_cast<uint32_t>(std::min<int64_t>(aivCores, std::max(tiles, balanced)));
 }
 
 static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
@@ -157,7 +162,7 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
     const int64_t availableBytes = static_cast<int64_t>(ubSize) - kReserveUbBytes;
     int64_t ubFactor = std::min(kMaxUbFactor, AlignDown(availableBytes / bytesPerElement, kVectorAlign));
     OP_CHECK_IF(ubFactor < kMinUbFactor, OP_LOGE(context, "insufficient UB for a tile"), return ge::GRAPH_FAILED);
-    const uint32_t blockDim = ChooseBlockDim(totalNum, reduction, ubFactor, aivCores);
+    const uint32_t blockDim = ChooseBlockDim(totalNum, reduction, full, ubFactor, aivCores);
     const bool parallelReduction = !isNone && blockDim > 1;
     bool doubleBuffer = false;
     if (isNone) {
@@ -184,7 +189,7 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
 
     tiling->noneDoubleBuffer = doubleBuffer ? 1 : 0;
     context->SetBlockDim(blockDim);
-    if (blockDim > 1) {
+    if (parallelReduction) {
         OP_CHECK_IF(
             context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
             OP_LOGE(context, "failed to set batch schedule mode"),
