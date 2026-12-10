@@ -20,13 +20,154 @@ using namespace AscendC;
 constexpr float kOne = 1.0f;
 constexpr float kHalf = 0.5f;
 constexpr float kTwoPi = 6.2831853071795864769f;
-constexpr float kFloatMax = 3.4028234663852886e38f;
+constexpr float kLogTwoPi = 1.83787706640934548f;
+constexpr float kMaxReuseEps = 0.125f;
+template <typename T>
+__aicore__ inline bool ReuseTargetLog(const PoissonNllLossTilingData& tiling)
+{
+    return std::is_same_v<T, half> && (tiling.logInput != 0 || tiling.eps <= kMaxReuseEps);
+}
+
+// Limit the error of uncompensated lane additions before the final tree.
+constexpr int32_t kPlainTiles = 32;
 
 template <HardEvent event>
 __aicore__ inline void Fence()
 {
     SetFlag<event>(EVENT_ID0);
     WaitFlag<event>(EVENT_ID0);
+}
+
+// Six FP32 vectors and two 32-byte-aligned tables fit in the 32 KiB reserve.
+constexpr uint32_t kLogChunk = 1024;
+constexpr uint32_t kLogTableStride = 24;
+constexpr uint32_t kLogElements = 6 * kLogChunk + 2 * kLogTableStride;
+constexpr float kFloatMax = 3.4028234663852886e38f;
+
+__aicore__ inline void SetLogCenter(
+    const LocalTensor<float>& table, uint32_t index, int32_t high, float low)
+{
+    table.SetValue(index, static_cast<float>(high) / 65536.0f);
+    table.SetValue(kLogTableStride + index, low);
+}
+
+__aicore__ inline void InitLogTable(const LocalTensor<float>& buffer, const PoissonNllLossTilingData& tiling)
+{
+    if (tiling.full == 0 || ReuseTargetLog<half>(tiling)) {
+        return;
+    }
+    // For c = 1 + i/16, store round(log(c)*2^16) and the remaining low part.
+    const auto table = buffer[6 * kLogChunk];
+    SetLogCenter(table, 0, 0, 0.000000000000e+00f);
+    SetLogCenter(table, 1, 3973, 1.452871122340e-06f);
+    SetLogCenter(table, 2, 7719, 4.428829459557e-07f);
+    SetLogCenter(table, 3, 11262, 5.774504784228e-06f);
+    SetLogCenter(table, 4, 14624, -9.799357902351e-07f);
+    SetLogCenter(table, 5, 17821, 6.835600829258e-06f);
+    SetLogCenter(table, 6, 20870, 2.803384159589e-06f);
+    SetLogCenter(table, 7, 23783, 5.713415930975e-06f);
+    SetLogCenter(table, 8, 26573, -6.693649648115e-06f);
+    SetLogCenter(table, 9, 29248, -1.959871580470e-06f);
+    SetLogCenter(table, 10, 31818, 3.665391075824e-06f);
+    SetLogCenter(table, 11, 34292, -6.250766702132e-06f);
+    SetLogCenter(table, 12, 36675, -3.009317648406e-07f);
+    SetLogCenter(table, 13, 38975, -4.195964244724e-06f);
+    SetLogCenter(table, 14, 41196, 7.585203624094e-06f);
+    SetLogCenter(table, 15, 43345, 6.270331302516e-06f);
+    SetLogCenter(table, 16, 45426, 1.428606820286e-06f);
+    Fence<HardEvent::S_V>();
+}
+
+// Full losses with large eps can cancel to within one ULP of the products.
+// Keep the low part of log(z) through the last addition.
+__aicore__ inline void ReducedLog(const LocalTensor<float>& value, const LocalTensor<float>& power,
+    const LocalTensor<float>& buffer, uint32_t count)
+{
+    const auto mantissa = buffer;
+    const auto center = buffer[kLogChunk];
+    const auto tmp = buffer[2 * kLogChunk];
+    const auto high = buffer[3 * kLogChunk];
+    const auto low = buffer[4 * kLogChunk];
+    const auto ratio = buffer[5 * kLogChunk];
+    const auto table = buffer[6 * kLogChunk];
+
+    // z = m * 2^k, 1 <= m < 2. Round m to c on the 1/16 grid.
+    const auto exponent = power.ReinterpretCast<int32_t>();
+    const auto bits = value.ReinterpretCast<int32_t>();
+    const auto mBits = mantissa.ReinterpretCast<int32_t>();
+    ShiftRight(exponent, bits, 23, count);
+    Adds(exponent, exponent, -127, count);
+    ShiftLeft(mBits, exponent, 23, count);
+    Sub(mBits, bits, mBits, count);
+    Cast(power, exponent, RoundMode::CAST_NONE, count);
+    constexpr float centerBias = 786432.0f;
+    Adds(center, mantissa, centerBias, count);
+    Adds(center, center, -centerBias, count);
+
+    // A center step advances the FP32 bit pattern by 2^19 and the table
+    // address by four bytes. Gather both parts using the same byte offset.
+    const auto offsets = tmp.ReinterpretCast<int32_t>();
+    Adds(offsets, center.ReinterpretCast<int32_t>(), -0x3f800000, count);
+    ShiftRight(offsets, offsets, 17, count);
+    const auto byteOffsets = tmp.ReinterpretCast<uint32_t>();
+    Gather(high, table, byteOffsets, 0, count);
+    Gather(low, table, byteOffsets, kLogTableStride * sizeof(float), count);
+    Axpy(high, power, 0.693145751953125f, count);
+    Axpy(low, power, 1.4286068202862268e-6f, count);
+
+    // Preserve +inf and NaN when extracting the exponent from the bits.
+    Mins(tmp, value, kFloatMax, count);
+    Sub(value, value, tmp, count);
+    Add(high, high, value, count);
+
+    // Split r = (m-c)/c into q (a multiple of 2^-13) and a residual
+    // from the exact product q*c. The high sum stays on the 2^-16 grid.
+    Sub(mantissa, mantissa, center, count);
+    Div(ratio, mantissa, center, count);
+    constexpr float ratioBias = 1536.0f;
+    Adds(tmp, ratio, ratioBias, count);
+    Adds(tmp, tmp, -ratioBias, count);
+    Add(high, high, tmp, count);
+    Mul(tmp, tmp, center, count);
+    Sub(mantissa, mantissa, tmp, count);
+    Div(mantissa, mantissa, center, count);
+    Add(low, low, mantissa, count);
+
+    // log1p(r) - r, with |r| <= 1/32. Truncation error is below 1.2e-13.
+    Muls(value, ratio, -1.0f / 8.0f, count);
+    for (int32_t degree = 7; degree >= 3; --degree) {
+        const float sign = (degree & 1) != 0 ? 1.0f : -1.0f;
+        Adds(value, value, sign / degree, count);
+        Mul(value, value, ratio, count);
+    }
+    Adds(value, value, -0.5f, count);
+    Mul(tmp, ratio, ratio, count);
+    Mul(value, value, tmp, count);
+    Add(value, value, low, count);
+    Add(value, value, high, count);
+}
+
+template <typename T, bool tiny = false>
+__aicore__ inline void LogValue(const LocalTensor<float>& value, const LocalTensor<float>& scratch,
+    const PoissonNllLossTilingData& tiling, const UnaryRepeatParams& unary,
+    const LocalTensor<float>& buffer, uint32_t count)
+{
+    if (tiling.full == 0 || !std::is_same_v<T, half> || ReuseTargetLog<T>(tiling)) {
+        Ln<float, false>(value, value, MASK_PLACEHOLDER, 1, unary);
+        return;
+    }
+    ResetMask();
+    SetMaskNorm();
+    for (uint32_t pos = 0; pos < count; pos += kLogChunk) {
+        const uint32_t remaining = count - pos;
+        ReducedLog(value[pos], scratch[pos], buffer, remaining < kLogChunk ? remaining : kLogChunk);
+    }
+    if constexpr (tiny) {
+        SetVectorMask<float>(count);
+    } else {
+        SetMaskCount();
+        SetVectorMask<uint8_t, MaskMode::COUNTER>(0, count);
+    }
 }
 
 // Store the sum and the sum of absolute values in separate, aligned planes.
@@ -90,13 +231,17 @@ public:
             x_ = rawX_.template ReinterpretCast<float>();
             targetValue_ = rawTarget_.template ReinterpretCast<float>();
         } else {
+            logBuffer_ = allocator.template Alloc<float, kLogElements>();
+            InitLogTable(logBuffer_, *tiling_);
             x_ = allocator.template Alloc<float>(n);
             targetValue_ = allocator.template Alloc<float>(n);
         }
         if constexpr (kReduction) {
             accumulator_ = allocator.template Alloc<float>(n);
             compensation_ = allocator.template Alloc<float>(n);
-            magnitude_ = allocator.template Alloc<float>((n + 511) / 512 * 8);
+            const uint32_t normCount = (n + 511) / 512 * 8;
+            constexpr uint32_t slotCount = 2 * POISSON_PARTIAL_SLOT_BYTES / sizeof(float);
+            magnitude_ = allocator.template Alloc<float>(normCount < slotCount ? slotCount : normCount);
         }
     }
 
@@ -128,7 +273,7 @@ public:
         }
 
         const bool multipleTiles = end - begin > tiling_->ubFactor;
-        const bool useCompensation = end - begin > 2 * tiling_->ubFactor;
+        const bool useCompensation = end - begin > kPlainTiles * tiling_->ubFactor;
         int32_t lastCount = 0;
         for (int64_t offset = begin; offset < end; offset += tiling_->ubFactor) {
             const int32_t count = TileCount(end - offset);
@@ -136,7 +281,15 @@ public:
             LoadTile(offset, count, hasPrevious);
             ComputeTile(count, x_, targetValue_, work_);
             if (multipleTiles) {
-                AccumulateMagnitude(count, hasPrevious);
+                if (useCompensation) {
+                    AccumulateMagnitude(count, hasPrevious);
+                } else if (hasPrevious) {
+                    Abs(x_, work_, count);
+                    Add(compensation_, compensation_, x_, count);
+                } else {
+                    // Reuse the idle compensation buffer for the L1 norm.
+                    Abs(compensation_, work_, count);
+                }
                 if (!hasPrevious) {
                     const auto spare = accumulator_;
                     accumulator_ = work_;
@@ -152,30 +305,32 @@ public:
             }
             lastCount = count;
         }
-        if (useCompensation) {
-            Sub(accumulator_, accumulator_, compensation_, tiling_->ubFactor);
-        }
-        const auto values = multipleTiles ? accumulator_ : work_;
         const uint32_t active = multipleTiles ? tiling_->ubFactor : lastCount;
-        if (multipleTiles) {
+        LocalTensor<float> sum = multipleTiles ? accumulator_ : work_;
+        LocalTensor<float> magnitude = multipleTiles ? compensation_ : x_;
+        if (useCompensation) {
+            Sub(accumulator_, accumulator_, compensation_, active);
             const auto scale = ReduceValues(magnitude_, (active + 63) / 64);
             Adds(targetValue_, scale, 0.0f, 1);
+            magnitude = targetValue_;
+            sum = ReduceValues(accumulator_, active);
         } else {
-            Abs(x_, values, active);
-            const auto scale = ReduceValues(x_, active);
-            Adds(targetValue_, scale, 0.0f, 1);
+            if (!multipleTiles) {
+                Abs(magnitude, sum, active);
+            }
+            ReducePair(sum, magnitude, active);
         }
-        const auto sum = ReduceValues(values, active);
-        Adds(work_, sum, 0.0f, 1);
         if constexpr (kParallelReduction) {
-            const uint32_t plane = ExchangePartialSums(workspace_, work_, targetValue_, x_, work_);
+            // Reuse the magnitude scratch space for two aligned workspace slots.
+            const uint32_t plane = ExchangePartialSums(workspace_, sum, magnitude, magnitude_, work_);
             if (plane != 0) {
-                const auto scale = ReduceValues(work_[plane], plane);
-                Adds(targetValue_, scale, 0.0f, 1);
-                FinishReduction(ReduceValues(work_, plane));
+                sum = work_;
+                magnitude = work_[plane];
+                ReducePair(sum, magnitude, plane);
+                FinishReduction(sum, magnitude);
             }
         } else {
-            FinishReduction(work_);
+            FinishReduction(sum, magnitude);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -294,37 +449,48 @@ private:
         }
     }
 
+    template <bool exact = false>
     __aicore__ inline void ComputeTile(
         int32_t count, const LocalTensor<float>& x, const LocalTensor<float>& targetValue,
         const LocalTensor<float>& work)
     {
+        const UnaryRepeatParams unary{};
+        const BinaryRepeatParams binary{};
+        SetMaskCount();
+        SetVectorMask<uint8_t, MaskMode::COUNTER>(0, count);
         if (tiling_->logInput != 0) {
-            Exp(work, x, count);
-            Mul(temp_, targetValue, x, count);
-            Sub(work, work, temp_, count);
+            Exp<float, false>(work, x, MASK_PLACEHOLDER, 1, unary);
+            Mul<float, false>(temp_, targetValue, x, MASK_PLACEHOLDER, 1, binary);
+            Sub<float, false>(work, work, temp_, MASK_PLACEHOLDER, 1, binary);
         } else {
-            Adds(temp_, x, tiling_->eps, count);
-            Ln(temp_, temp_, count);
-            Mul(work, targetValue, temp_, count);
-            Sub(work, x, work, count);
+            Adds<float, false>(temp_, x, tiling_->eps, MASK_PLACEHOLDER, 1, unary);
+            LogValue<T>(temp_, work, *tiling_, unary, logBuffer_, count);
+            Mul<float, false>(work, targetValue, temp_, MASK_PLACEHOLDER, 1, binary);
+            Sub<float, false>(work, x, work, MASK_PLACEHOLDER, 1, binary);
         }
 
-        if (tiling_->full == 0) {
-            return;
+        if (tiling_->full != 0) {
+            Maxs<float, false>(temp_, targetValue, kOne, MASK_PLACEHOLDER, 1, unary);
+            LogValue<T>(temp_, x, *tiling_, unary, logBuffer_, count);
+            Mul<float, false>(x, temp_, targetValue, MASK_PLACEHOLDER, 1, binary);
+            Sub<float, false>(x, x, targetValue, MASK_PLACEHOLDER, 1, binary);
+            if (!exact && ReuseTargetLog<T>(*tiling_)) {
+                Adds<float, false>(temp_, temp_, kLogTwoPi, MASK_PLACEHOLDER, 1, unary);
+            } else {
+                Muls<float, false>(temp_, targetValue, kTwoPi, MASK_PLACEHOLDER, 1, unary);
+                Ln<float, false>(temp_, temp_, MASK_PLACEHOLDER, 1, unary);
+            }
+            Muls<float, false>(temp_, temp_, kHalf, MASK_PLACEHOLDER, 1, unary);
+            Add<float, false>(x, x, temp_, MASK_PLACEHOLDER, 1, binary);
         }
-
-        Maxs(temp_, targetValue, kOne, count);
-        Ln(temp_, temp_, count);
-        Mul(x, temp_, targetValue, count);
-        Sub(x, x, targetValue, count);
-        Muls(temp_, targetValue, kTwoPi, count);
-        Ln(temp_, temp_, count);
-        Muls(temp_, temp_, kHalf, count);
-        Add(x, x, temp_, count);
-        Compares(mask_, targetValue, kOne, CMPMODE::GT, CompareCount(count));
-        Duplicate(temp_, 0.0f, count);
-        Select(targetValue, mask_, x, temp_, SELMODE::VSEL_TENSOR_TENSOR_MODE, count);
-        Add(work, work, targetValue, count);
+        ResetMask();
+        SetMaskNorm();
+        if (tiling_->full != 0) {
+            Compares(mask_, targetValue, kOne, CMPMODE::GT, CompareCount(count));
+            Duplicate(temp_, 0.0f, count);
+            Select(targetValue, mask_, x, temp_, SELMODE::VSEL_TENSOR_TENSOR_MODE, count);
+            Add(work, work, targetValue, count);
+        }
     }
 
     __aicore__ inline int32_t CompareCount(int32_t count) const
@@ -361,6 +527,32 @@ private:
         Select(compensation_, mask_, compensation_, x_, SELMODE::VSEL_TENSOR_TENSOR_MODE, count);
         // Keep untouched lanes in the accumulator for the final partial tile.
         Adds(accumulator_, work_, 0.0f, count);
+    }
+
+    // Independent source/destination pairs share a mask and one barrier per level.
+    __aicore__ inline void ReducePair(
+        LocalTensor<float>& sum, LocalTensor<float>& magnitude, uint32_t count)
+    {
+        LocalTensor<float> nextSum = temp_;
+        LocalTensor<float> nextMagnitude = targetValue_;
+        SetMaskCount();
+        while (count > 1) {
+            SetVectorMask<uint8_t, MaskMode::COUNTER>(0, count);
+            ReduceRepeat<ReduceType::SUM, float, float, false>(
+                nextSum, sum, MASK_PLACEHOLDER, 1, 1, 1, 8);
+            ReduceRepeat<ReduceType::SUM, float, float, false>(
+                nextMagnitude, magnitude, MASK_PLACEHOLDER, 1, 1, 1, 8);
+            PipeBarrier<PIPE_V>();
+            const auto oldSum = sum;
+            const auto oldMagnitude = magnitude;
+            sum = nextSum;
+            magnitude = nextMagnitude;
+            nextSum = oldSum;
+            nextMagnitude = oldMagnitude;
+            count = (count + 63) / 64;
+        }
+        ResetMask();
+        SetMaskNorm();
     }
 
     __aicore__ inline void ReduceRepeatBlock(
@@ -430,7 +622,7 @@ private:
         for (int64_t offset = 0; offset < tiling_->totalNum; offset += tiling_->ubFactor) {
             lastCount = TileCount(tiling_->totalNum - offset);
             LoadTile(offset, lastCount, true);
-            ComputeTile(lastCount, x_, targetValue_, work_);
+            ComputeTile<true>(lastCount, x_, targetValue_, work_);
             for (int32_t j = 0; j + rowSize <= lastCount; j += rowSize) {
                 Add(accumulator_, accumulator_, work_[j], rowSize);
                 ++completed;
@@ -473,16 +665,22 @@ private:
         StoreReduction(work_);
     }
 
-    __aicore__ inline void FinishReduction(const LocalTensor<float>& total)
+    __aicore__ inline void FinishReduction(const LocalTensor<float>& total, const LocalTensor<float>& norm)
     {
         Fence<HardEvent::V_S>();
         const float sum = total.GetValue(0);
-        const float magnitude = targetValue_.GetValue(0);
+        const float magnitude = norm.GetValue(0);
         Fence<HardEvent::S_V>();
         // A small signed result relative to the L1 norm signals cancellation.
         const float absSum = sum < 0.0f ? -sum : sum;
         // Opposite partial overflows can also hide a finite reference result.
-        if (!(absSum <= kFloatMax) || absSum < magnitude * (1.0f / 128.0f)) {
+        const bool reused = tiling_->full != 0 && ReuseTargetLog<T>(*tiling_);
+        const float threshold = reused ? 0.125f : (1.0f / 128.0f);
+        const float outputScale = tiling_->reduction == POISSON_REDUCTION_MEAN
+            ? static_cast<float>(tiling_->totalNum) : 1.0f;
+        const bool nearHalfOverflow = std::is_same_v<T, half> && absSum >= 65456.0f * outputScale &&
+            absSum <= 65584.0f * outputScale;
+        if (!(absSum <= kFloatMax) || absSum < magnitude * threshold || nearHalfOverflow) {
             RecoverCancellation();
         } else {
             StoreReduction(total);
@@ -515,6 +713,7 @@ private:
     LocalTensor<float> temp_;
     LocalTensor<float> accumulator_;
     LocalTensor<float> compensation_;
+    LocalTensor<float> logBuffer_;
     LocalTensor<float> magnitude_;
     LocalTensor<uint8_t> mask_;
 };
@@ -549,10 +748,13 @@ public:
         SetVectorMask<float>(count);
         LocalTensor<float> x;
         LocalTensor<float> t;
+        LocalTensor<float> logBuffer;
         if constexpr (std::is_same_v<T, float>) {
             x = rawX.template ReinterpretCast<float>();
             t = rawTarget.template ReinterpretCast<float>();
         } else {
+            logBuffer = allocator.template Alloc<float, kLogElements>();
+            InitLogTable(logBuffer, tiling);
             x = allocator.template Alloc<float, POISSON_FP32_REPEAT>();
             t = allocator.template Alloc<float, POISSON_FP32_REPEAT>();
             Cast<float, T, false>(x, rawX, RoundMode::CAST_NONE, MASK_PLACEHOLDER, 1, unary);
@@ -565,13 +767,13 @@ public:
             Sub<float, false>(values, values, scratch, MASK_PLACEHOLDER, 1, binary);
         } else {
             Adds<float, false>(scratch, x, tiling.eps, MASK_PLACEHOLDER, 1, unary);
-            Ln<float, false>(scratch, scratch, MASK_PLACEHOLDER, 1, unary);
+            LogValue<T, true>(scratch, values, tiling, unary, logBuffer, count);
             Mul<float, false>(values, t, scratch, MASK_PLACEHOLDER, 1, binary);
             Sub<float, false>(values, x, values, MASK_PLACEHOLDER, 1, binary);
         }
 
         if (tiling.full != 0) {
-            AddStirling(x, t, values, scratch, unary, binary);
+            AddStirling(x, t, values, scratch, unary, binary, tiling, logBuffer);
         }
 
         // Host selects this entry for elementwise output and scalar inputs.
@@ -590,14 +792,19 @@ public:
 private:
     __aicore__ inline void AddStirling(
         const LocalTensor<float>& x, const LocalTensor<float>& t, const LocalTensor<float>& values,
-        const LocalTensor<float>& scratch, const UnaryRepeatParams& unary, const BinaryRepeatParams& binary)
+        const LocalTensor<float>& scratch, const UnaryRepeatParams& unary, const BinaryRepeatParams& binary,
+        const PoissonNllLossTilingData& tiling, const LocalTensor<float>& logBuffer)
     {
         Maxs<float, false>(scratch, t, kOne, MASK_PLACEHOLDER, 1, unary);
-        Ln<float, false>(scratch, scratch, MASK_PLACEHOLDER, 1, unary);
+        LogValue<T, true>(scratch, x, tiling, unary, logBuffer, tiling.totalNum);
         Mul<float, false>(x, scratch, t, MASK_PLACEHOLDER, 1, binary);
         Sub<float, false>(x, x, t, MASK_PLACEHOLDER, 1, binary);
-        Muls<float, false>(scratch, t, kTwoPi, MASK_PLACEHOLDER, 1, unary);
-        Ln<float, false>(scratch, scratch, MASK_PLACEHOLDER, 1, unary);
+        if (ReuseTargetLog<T>(tiling)) {
+            Adds<float, false>(scratch, scratch, kLogTwoPi, MASK_PLACEHOLDER, 1, unary);
+        } else {
+            Muls<float, false>(scratch, t, kTwoPi, MASK_PLACEHOLDER, 1, unary);
+            Ln<float, false>(scratch, scratch, MASK_PLACEHOLDER, 1, unary);
+        }
         Muls<float, false>(scratch, scratch, kHalf, MASK_PLACEHOLDER, 1, unary);
         Add<float, false>(x, x, scratch, MASK_PLACEHOLDER, 1, binary);
 
