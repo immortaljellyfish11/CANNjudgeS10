@@ -7,7 +7,6 @@
 namespace optiling {
 namespace {
 constexpr int64_t VECTOR_ELEMENTS = 64;
-constexpr int64_t MIN_CORE_ELEMENTS = 3072;
 constexpr int64_t FP32_MAX_TILE = 7168;
 constexpr int64_t FP16_MAX_TILE = 12288;
 constexpr int64_t BF16_MAX_TILE = 8192;
@@ -52,7 +51,15 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     if (total < 1 || total > (int64_t{1} << 31) || availableCores < 1 || tileLimit < VECTOR_ELEMENTS) {
         return ge::GRAPH_FAILED;
     }
-    const int64_t requestedCores = std::min(availableCores, CeilDivide(total, MIN_CORE_ELEMENTS));
+    // Approximate latency by launchCost * cores + workCost * total / cores.
+    // Add a core only while its saved work exceeds the dispatch cost.
+    const int64_t dispatchElements = desc->GetDataType() == ge::DT_FLOAT16 ? 1024 : 640;
+    const int64_t singleCapacity = desc->GetDataType() == ge::DT_FLOAT16 ? 24064 : 12032;
+    int64_t requestedCores = std::min(availableCores, CeilDivide(total, singleCapacity * 2));
+    while (requestedCores < availableCores &&
+           requestedCores * (requestedCores + 1) * dispatchElements < total) {
+        ++requestedCores;
+    }
     const int64_t block = CeilDivide(CeilDivide(total, VECTOR_ELEMENTS), requestedCores) * VECTOR_ELEMENTS;
     data->totalNum = total;
     data->blockFactor = block;

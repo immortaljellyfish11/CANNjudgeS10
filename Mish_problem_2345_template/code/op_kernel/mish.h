@@ -77,66 +77,73 @@ __aicore__ inline void WriteTile(GlobalTensor<Element> dest, LocalTensor<Element
 template <typename Element>
 __aicore__ inline void SingleTile(GlobalTensor<Element> dest, GlobalTensor<Element> source, uint32_t count)
 {
-    const uint32_t capacity = (count + 63) / 64 * 64;
-    const uint32_t typedBytes = capacity * sizeof(Element);
     using T = Compute<Element>;
+    // Each fixed slot starts on a 512-byte boundary. Opposite input phases
+    // keep the two sources of Mul and Div in different UB bank groups.
+    constexpr uint32_t capacity = std::is_same<Element, half>::value ? 24064 : 12032;
+    constexpr uint32_t typedBytes = capacity * sizeof(Element);
+    constexpr uint32_t stride = capacity + 256 / sizeof(T);
+    constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
     LocalTensor<Element> input(TPosition::VECIN, 0, capacity);
     LocalTensor<Element> output(TPosition::VECOUT, typedBytes, capacity);
-    constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
-    LocalTensor<T> scratch(TPosition::VECCALC, 2 * typedBytes, slices * capacity);
+    LocalTensor<T> scratch(TPosition::VECCALC, 2 * typedBytes, slices * stride);
     ReadTile(input, source, count);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    Evaluate(output, input, scratch, capacity, count);
+    Evaluate(output, input, scratch, stride, count);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WriteTile(dest, output, count);
 }
 
 template <typename Element>
-class StreamTiles {
-public:
-    __aicore__ inline void Run(GlobalTensor<Element> dest, GlobalTensor<Element> source, int64_t length, uint32_t tile)
-    {
-        pipe.InitBuffer(inputQueue, 2, tile * sizeof(Element));
-        pipe.InitBuffer(outputQueue, 2, tile * sizeof(Element));
-        using T = Compute<Element>;
-        constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
-        constexpr uint32_t padding = std::is_same<Element, float>::value ? 0 : 256 / sizeof(T);
-        const uint32_t stride = tile + padding;
-        pipe.InitBuffer(scratch, slices * stride * sizeof(T));
-        auto workspace = scratch.Get<T>();
-        Enqueue(source, tile);
-        for (int64_t offset = 0; offset < length; offset += tile) {
-            const int64_t remaining = length - offset;
-            const uint32_t count = remaining < tile ? static_cast<uint32_t>(remaining) : tile;
-            if (remaining > tile) {
-                const int64_t next = remaining - tile;
-                Enqueue(source[offset + tile], next < tile ? static_cast<uint32_t>(next) : tile);
-            }
-            auto input = inputQueue.DeQue<Element>();
-            auto output = outputQueue.AllocTensor<Element>();
-            Evaluate(output, input, workspace, stride, count);
-            outputQueue.EnQue(output);
-            inputQueue.FreeTensor(input);
-            auto ready = outputQueue.DeQue<Element>();
-            WriteTile(dest[offset], ready, count);
-            outputQueue.FreeTensor(ready);
-        }
-    }
+__aicore__ inline void StreamTiles(GlobalTensor<Element> dest, GlobalTensor<Element> source,
+    int64_t length, uint32_t tile)
+{
+    using T = Compute<Element>;
+    constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
+    constexpr uint32_t padding = std::is_same<Element, float>::value ? 0 : 256 / sizeof(T);
+    const uint32_t stride = tile + padding;
+    const uint32_t pairBytes = 2 * tile * sizeof(Element);
+    LocalTensor<Element> inputs(TPosition::VECIN, 0, 2 * tile);
+    LocalTensor<Element> outputs(TPosition::VECOUT, pairBytes, 2 * tile);
+    LocalTensor<T> scratch(TPosition::VECCALC, 2 * pairBytes, slices * stride);
 
-private:
-    __aicore__ inline void Enqueue(GlobalTensor<Element> source, uint32_t count)
-    {
-        auto local = inputQueue.AllocTensor<Element>();
-        ReadTile(local, source, count);
-        inputQueue.EnQue(local);
+    ReadTile(inputs, source, tile);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    event_t slot = EVENT_ID0;
+    for (int64_t offset = 0; offset < length; offset += tile) {
+        const int64_t remaining = length - offset;
+        const uint32_t count = remaining < tile ? static_cast<uint32_t>(remaining) : tile;
+        const uint32_t index = slot == EVENT_ID0 ? 0 : tile;
+        const event_t nextSlot = slot == EVENT_ID0 ? EVENT_ID1 : EVENT_ID0;
+        if (remaining > tile) {
+            if (offset != 0) {
+                WaitFlag<HardEvent::V_MTE2>(nextSlot);
+            }
+            const int64_t next = remaining - tile;
+            ReadTile(inputs[tile - index], source[offset + tile], next < tile ? static_cast<uint32_t>(next) : tile);
+            SetFlag<HardEvent::MTE2_V>(nextSlot);
+        }
+        WaitFlag<HardEvent::MTE2_V>(slot);
+        if (offset >= 2 * tile) {
+            WaitFlag<HardEvent::MTE3_V>(slot);
+        }
+        Evaluate(outputs[index], inputs[index], scratch, stride, count);
+        // Only a later visit to this slot needs the two reuse events.
+        const bool reuse = remaining > 2 * tile;
+        if (reuse) {
+            SetFlag<HardEvent::V_MTE2>(slot);
+        }
+        SetFlag<HardEvent::V_MTE3>(slot);
+        WaitFlag<HardEvent::V_MTE3>(slot);
+        WriteTile(dest[offset], outputs[index], count);
+        if (reuse) {
+            SetFlag<HardEvent::MTE3_V>(slot);
+        }
+        slot = nextSlot;
     }
-    TPipe pipe;
-    TQue<QuePosition::VECIN, 2> inputQueue;
-    TQue<QuePosition::VECOUT, 2> outputQueue;
-    TBuf<QuePosition::VECCALC> scratch;
-};
+}
 
 template <typename Element>
 __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& data)
@@ -161,11 +168,11 @@ __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& 
         }
         dest.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     }
-    if (length <= tile) {
+    constexpr int64_t singleCapacity = std::is_same<Element, half>::value ? 24064 : 12032;
+    if (length <= singleCapacity) {
         SingleTile(dest, source, static_cast<uint32_t>(length));
     } else {
-        StreamTiles<Element> op;
-        op.Run(dest, source, length, static_cast<uint32_t>(tile));
+        StreamTiles(dest, source, length, static_cast<uint32_t>(tile));
     }
 }
 }
