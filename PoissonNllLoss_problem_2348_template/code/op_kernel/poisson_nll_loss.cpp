@@ -20,14 +20,26 @@ __global__ __aicore__ void poisson_nll_loss(
     GET_TILING_DATA_WITH_STRUCT(PoissonNllLossTilingData, tilingData, tiling);
     if constexpr (schMode ==
         static_cast<uint32_t>(PoissonNllLossTilingKey::TILING_KEY_POISSONNLLLOSS_MODE_0)) {
-        NsPoissonNllLoss::PoissonNllLoss<half> op;
-        op.Init(input_x, target, loss, &tilingData);
-        op.Process();
+        if (tilingData.reduction == POISSON_REDUCTION_NONE) {
+            NsPoissonNllLoss::PoissonNllLossStatic<half, false> op;
+            op.Init(input_x, target, loss, &tilingData);
+            op.Process();
+        } else {
+            NsPoissonNllLoss::PoissonNllLossStatic<half, true> op;
+            op.Init(input_x, target, loss, &tilingData);
+            op.Process();
+        }
     }
     if constexpr (schMode ==
         static_cast<uint32_t>(PoissonNllLossTilingKey::TILING_KEY_POISSONNLLLOSS_MODE_1)) {
-        NsPoissonNllLoss::PoissonNllLoss<float> op;
-        op.Init(input_x, target, loss, &tilingData);
-        op.Process();
+        if (tilingData.reduction == POISSON_REDUCTION_NONE) {
+            NsPoissonNllLoss::PoissonNllLossStatic<float, false> op;
+            op.Init(input_x, target, loss, &tilingData);
+            op.Process();
+        } else {
+            NsPoissonNllLoss::PoissonNllLossStatic<float, true> op;
+            op.Init(input_x, target, loss, &tilingData);
+            op.Process();
+        }
     }
 }

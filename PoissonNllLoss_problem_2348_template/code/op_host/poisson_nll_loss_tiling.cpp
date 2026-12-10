@@ -150,7 +150,7 @@ static ge::graphStatus PoissonNllLossTilingFunc(gert::TilingContext* context)
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
 
     const int64_t typeSize = static_cast<int64_t>(ge::GetSizeInBytes(1, dataType));
-    const int64_t bytesPerElement = 3 * typeSize + 4 * static_cast<int64_t>(sizeof(float)) + 1;
+    const int64_t bytesPerElement = dataType == ge::DT_FLOAT16 ? (reduction == POISSON_REDUCTION_NONE ? 21 : 29) : (reduction == POISSON_REDUCTION_NONE ? 17 : 25);
     const int64_t availableBytes = static_cast<int64_t>(ubSize) - kReserveUbBytes;
     int64_t ubFactor = AlignDown(availableBytes / bytesPerElement, kVectorAlign);
     ubFactor = std::max(kMinUbFactor, std::min(kMaxUbFactor, ubFactor));
