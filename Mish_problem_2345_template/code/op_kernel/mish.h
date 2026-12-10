@@ -147,15 +147,17 @@ __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& 
     GlobalTensor<Element> dest;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(input) + start, length);
     dest.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(output) + start, length);
-    if (data.streamThroughL2) {
+    const bool bypassL2 = data.ubFactor < 0;
+    const int64_t tile = bypassL2 ? -data.ubFactor : data.ubFactor;
+    if (bypassL2) {
         source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         dest.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     }
-    if (length <= data.ubFactor) {
+    if (length <= tile) {
         SingleTile(dest, source, static_cast<uint32_t>(length));
     } else {
         StreamTiles<Element> op;
-        op.Run(dest, source, length, static_cast<uint32_t>(data.ubFactor));
+        op.Run(dest, source, length, static_cast<uint32_t>(tile));
     }
 }
 }
