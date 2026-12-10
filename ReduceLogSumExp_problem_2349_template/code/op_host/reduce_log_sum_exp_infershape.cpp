@@ -1,37 +1,35 @@
 /*!
  * \file reduce_log_sum_exp_infershape.cpp
- * \brief ReduceLogSumExp 算子形状推导实现
+ * \brief ReduceLogSumExp shape inference
  */
 
 #include "register/op_impl_registry.h"
-#include "exe_graph/runtime/infer_shape_context.h"
 
-using namespace ge;
+#include "reduce_log_sum_exp_common.h"
+
+using namespace ReduceLogSumExpCommon;
 
 namespace ops {
 
 static ge::graphStatus InferShapeReduceLogSumExp(gert::InferShapeContext* context)
 {
-    // TODO: 实现形状推导逻辑
-    const gert::Shape* input_shape = (2 > 0) ? context->GetInputShape(0) : nullptr;
-    // 注意：无输入算子时 input_shape 为 nullptr，需在此处手动设置输出 shape
+    const gert::Shape* inputShape = context->GetInputShape(0);
+    gert::Shape* outputShape = context->GetOutputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, outputShape);
 
-    for (size_t i = 0; i < 1; i++) {
-        gert::Shape* output_shape = context->GetOutputShape(i);
-        if (output_shape == nullptr) {
-            return ge::GRAPH_FAILED;
-        }
-        const gert::Shape* in_shape = (i < 2) ? context->GetInputShape(i) : input_shape;
-        if (in_shape == nullptr) {
-            in_shape = input_shape;
-        }
-        if (in_shape != nullptr) {
-            *output_shape = *in_shape;
-        }
-    }
+    AxesInfo axesInfo;
+    OP_CHECK_IF(
+        ParseAxes(*inputShape, context->GetInputTensor(1), axesInfo) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "failed to parse axes"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        BuildOutputShape(*inputShape, axesInfo, GetKeepDims(context), *outputShape) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "failed to build output shape"),
+        return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(ReduceLogSumExp).InferShape(InferShapeReduceLogSumExp);
+IMPL_OP_INFERSHAPE(ReduceLogSumExp).InferShape(InferShapeReduceLogSumExp).InputsDataDependency({1});
 
 } // namespace ops

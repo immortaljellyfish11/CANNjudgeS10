@@ -31,6 +31,15 @@ npu_op_code_gen(
         -I$ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/graph
 )
 
+# ValueDepend adds an IntArray entry point. Preserve the template's tensor ABI.
+foreach(generated_file aclnn_reduce_log_sum_exp.cpp aclnn_reduce_log_sum_exp.h)
+    set(api_file "${ASCEND_AUTOGEN_PATH}/${generated_file}")
+    file(READ "${api_file}" api_source)
+    string(REPLACE "aclnnReduceLogSumExpGetWorkspaceSize" "aclnnReduceLogSumExpIntArrayGetWorkspaceSize" api_source "${api_source}")
+    string(REPLACE "aclnnReduceLogSumExpTensorGetWorkspaceSize" "aclnnReduceLogSumExpGetWorkspaceSize" api_source "${api_source}")
+    file(WRITE "${api_file}" "${api_source}")
+endforeach()
+
 npu_op_library(cust_optiling TILING
     ${host_ops_srcs}
 )
@@ -44,17 +53,17 @@ target_include_directories(cust_optiling PRIVATE
 )
 
 set(op_api_dir ${CMAKE_CURRENT_SOURCE_DIR}/../op_api)
-if(EXISTS ${op_api_dir} AND IS_DIRECTORY ${op_api_dir})
-    file(GLOB op_api_srcs ${op_api_dir}/*.cpp)
-else()
-    file(GLOB op_api_srcs "${CMAKE_BINARY_DIR}/autogen/aclnn_*.cpp")
-endif()
+set(generated_api "${ASCEND_AUTOGEN_PATH}/aclnn_reduce_log_sum_exp.cpp")
+set_source_files_properties("${generated_api}" PROPERTIES COMPILE_DEFINITIONS
+    "aclnnReduceLogSumExpGetWorkspaceSize=aclnnReduceLogSumExpGeneratedTensorGetWorkspaceSize;aclnnReduceLogSumExp=aclnnReduceLogSumExpGeneratedExecute")
+set(op_api_srcs "${generated_api}" "${op_api_dir}/tensor_axes.cpp")
 
 npu_op_library(cust_opapi ACLNN
     ${op_api_srcs}
 )
 
 target_include_directories(cust_opapi PRIVATE
+    ${ASCEND_AUTOGEN_PATH}
     ${op_api_dir}
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include
     $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include/aclnn
