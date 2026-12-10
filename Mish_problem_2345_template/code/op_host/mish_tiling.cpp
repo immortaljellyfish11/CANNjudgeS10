@@ -1,100 +1,72 @@
-/*!
- * \file mish_tiling.cpp
- * \brief Mish 算子 Tiling 实现
- */
-
+#include <algorithm>
 #include "register/op_def_registry.h"
-#include "op_common/log/log.h"
-#include "op_common/op_host/util/math_util.h"
-#include "op_common/op_host/util/platform_util.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "../op_kernel/mish_tiling_data.h"
 #include "../op_kernel/mish_tiling_key.h"
 
 namespace optiling {
+namespace {
+constexpr int64_t VECTOR_ELEMENTS = 64;
+constexpr int64_t MIN_CORE_ELEMENTS = 256;
+constexpr int64_t MAX_TILE_ELEMENTS = 4096;
+constexpr int64_t MAX_BYTES_PER_ELEMENT = 28;
 
-using Ops::Base::CeilDiv;
-using Ops::Base::CeilAlign;
-using Ops::Base::FloorDiv;
-using Ops::Base::FloorAlign;
-using Ops::Base::GetUbBlockSize;
+int64_t CeilDivide(int64_t value, int64_t divisor)
+{
+    return (value + divisor - 1) / divisor;
+}
 
-constexpr uint32_t WS_SYS_SIZE = 0U;
-constexpr int64_t TYPE_SIZE = 4;
-constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
-
-static const gert::Shape g_vec_1_shape = {1};
-
-static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
-    if (in_shape.GetDimNum() == 0) {
-        return g_vec_1_shape;
+ge::graphStatus MishTilingFunc(gert::TilingContext* context)
+{
+    const auto* shape = context->GetInputShape(0);
+    const auto* desc = context->GetInputDesc(0);
+    auto* platformInfo = context->GetPlatformInfo();
+    auto* data = context->GetTilingData<MishTilingData>();
+    auto* workspace = context->GetWorkspaceSizes(1);
+    if (!shape || !desc || !platformInfo || !data || !workspace) {
+        return ge::GRAPH_FAILED;
     }
-    return in_shape;
-}
 
-static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
-{
-    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
-    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
-    coreNum = ascendcPlatform.GetCoreNumAiv();
-    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
-    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
-    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
-    return ge::GRAPH_SUCCESS;
-}
-
-static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
-{
-    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
-    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
-    currentWorkspace[0] = WS_SYS_SIZE;
-    return ge::GRAPH_SUCCESS;
-}
-
-static ge::graphStatus MishTilingFunc(gert::TilingContext* context)
-{
-    // TODO: 实现 Tiling 逻辑
-    uint64_t ubSize;
-    int64_t coreNum;
-    OP_CHECK_IF(
-        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
-        OP_LOGE(context, "GetPlatformInfo error"),
-        return ge::GRAPH_FAILED);
-
-    OP_CHECK_IF(
-        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
-        OP_LOGE(context, "GetWorkspaceSize error"),
-        return ge::GRAPH_FAILED);
-
-    MishTilingData* tiling = context->GetTilingData<MishTilingData>();
-    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
-
-    // TODO: 设置 tiling 数据
-    tiling->totalNum = 0;
-    tiling->blockFactor = 1;
-    tiling->ubFactor = 0;
-
-    context->SetBlockDim(1);
-
-    // 根据输入 dtype 选择 tilingKey
-    uint64_t tilingKey;
-    auto inputDesc = context->GetInputDesc(0);
-    if (inputDesc != nullptr && (inputDesc->GetDataType() == ge::DT_FLOAT16 || inputDesc->GetDataType() == ge::DT_BF16)) {
-        tilingKey = GET_TPL_TILING_KEY(MISH_TPL_SCH_MODE_0);
-    } else {
-        tilingKey = GET_TPL_TILING_KEY(MISH_TPL_SCH_MODE_1);
+    platform_ascendc::PlatformAscendC platform(platformInfo);
+    const int64_t availableCores = platform.GetCoreNumAiv();
+    uint64_t ubBytes = 0;
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+    const int64_t total = shape->GetStorageShape().GetShapeSize();
+    const int64_t tileLimit = std::min<int64_t>(MAX_TILE_ELEMENTS,
+        ubBytes / MAX_BYTES_PER_ELEMENT / VECTOR_ELEMENTS * VECTOR_ELEMENTS);
+    if (total < 1 || total > (int64_t{1} << 31) || availableCores < 1 || tileLimit < VECTOR_ELEMENTS) {
+        return ge::GRAPH_FAILED;
     }
-    context->SetTilingKey(tilingKey);
-    return ge::GRAPH_SUCCESS;
-}
+    const int64_t requestedCores = std::min(availableCores, CeilDivide(total, MIN_CORE_ELEMENTS));
+    const int64_t block = CeilDivide(CeilDivide(total, VECTOR_ELEMENTS), requestedCores) * VECTOR_ELEMENTS;
+    data->totalNum = total;
+    data->blockFactor = block;
+    data->ubFactor = std::min(tileLimit, block);
+    context->SetBlockDim(static_cast<uint32_t>(CeilDivide(total, block)));
+    workspace[0] = 0;
 
-static ge::graphStatus TilingParseForMish([[maybe_unused]] gert::TilingParseContext* context)
-{
+    switch (desc->GetDataType()) {
+        case ge::DT_FLOAT16:
+            context->SetTilingKey(GET_TPL_TILING_KEY(MISH_FP16));
+            break;
+        case ge::DT_FLOAT:
+            context->SetTilingKey(GET_TPL_TILING_KEY(MISH_FP32));
+            break;
+        case ge::DT_BF16:
+            context->SetTilingKey(GET_TPL_TILING_KEY(MISH_BF16));
+            break;
+        default:
+            return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
 struct MishCompileInfo {};
+ge::graphStatus TilingParseForMish(gert::TilingParseContext*)
+{
+    return ge::GRAPH_SUCCESS;
+}
+}
 
 IMPL_OP_OPTILING(Mish).Tiling(MishTilingFunc).TilingParse<MishCompileInfo>(TilingParseForMish);
-
-} // namespace optiling
+}
