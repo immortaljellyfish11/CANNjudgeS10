@@ -7,8 +7,8 @@
 namespace optiling {
 namespace {
 constexpr int64_t VECTOR_ELEMENTS = 64;
-constexpr int64_t MIN_CORE_ELEMENTS = 256;
-constexpr int64_t MAX_TILE_ELEMENTS = 4096;
+constexpr int64_t MIN_CORE_ELEMENTS = 3072;
+constexpr int64_t MAX_TILE_ELEMENTS = 7168;
 constexpr int64_t MAX_BYTES_PER_ELEMENT = 28;
 
 int64_t CeilDivide(int64_t value, int64_t divisor)
@@ -43,6 +43,11 @@ ge::graphStatus MishTilingFunc(gert::TilingContext* context)
     data->blockFactor = block;
     data->ubFactor = std::min(tileLimit, block);
     context->SetBlockDim(static_cast<uint32_t>(CeilDivide(total, block)));
+    uint64_t cacheBytes = 0;
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, cacheBytes);
+    const uint64_t elementBytes = desc->GetDataType() == ge::DT_FLOAT ? 4 : 2;
+    const uint64_t transferBytes = static_cast<uint64_t>(total) * elementBytes * 2;
+    data->streamThroughL2 = cacheBytes != 0 && transferBytes > cacheBytes;
     workspace[0] = 0;
 
     switch (desc->GetDataType()) {
