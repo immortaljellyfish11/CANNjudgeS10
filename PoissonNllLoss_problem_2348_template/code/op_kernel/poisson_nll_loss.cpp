@@ -4,42 +4,39 @@
  */
 
 #include "poisson_nll_loss.h"
-
-enum class PoissonNllLossTilingKey : uint32_t
-{
-    TILING_KEY_POISSONNLLLOSS_MODE_0 = 0,
-    TILING_KEY_POISSONNLLLOSS_MODE_1 = 1,
-};
+#include "poisson_nll_loss_tiling_key.h"
 
 template <uint32_t schMode>
 __global__ __aicore__ void poisson_nll_loss(
     GM_ADDR input_x, GM_ADDR target, GM_ADDR loss, GM_ADDR workspace, GM_ADDR tiling)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     REGISTER_TILING_DEFAULT(PoissonNllLossTilingData);
     GET_TILING_DATA_WITH_STRUCT(PoissonNllLossTilingData, tilingData, tiling);
-    if constexpr (schMode ==
-        static_cast<uint32_t>(PoissonNllLossTilingKey::TILING_KEY_POISSONNLLLOSS_MODE_0)) {
-        if (tilingData.reduction == POISSON_REDUCTION_NONE) {
-            NsPoissonNllLoss::PoissonNllLossStatic<half, false> op;
-            op.Init(input_x, target, loss, &tilingData);
-            op.Process();
-        } else {
-            NsPoissonNllLoss::PoissonNllLossStatic<half, true> op;
-            op.Init(input_x, target, loss, &tilingData);
-            op.Process();
-        }
-    }
-    if constexpr (schMode ==
-        static_cast<uint32_t>(PoissonNllLossTilingKey::TILING_KEY_POISSONNLLLOSS_MODE_1)) {
-        if (tilingData.reduction == POISSON_REDUCTION_NONE) {
-            NsPoissonNllLoss::PoissonNllLossStatic<float, false> op;
-            op.Init(input_x, target, loss, &tilingData);
-            op.Process();
-        } else {
-            NsPoissonNllLoss::PoissonNllLossStatic<float, true> op;
-            op.Init(input_x, target, loss, &tilingData);
-            op.Process();
-        }
+    constexpr bool kHalf = schMode == POISSONNLLLOSS_TPL_SCH_MODE_0 ||
+                           schMode == POISSONNLLLOSS_TPL_SCH_MODE_2 ||
+                           schMode == POISSONNLLLOSS_TPL_TINY_HALF ||
+                           schMode == POISSONNLLLOSS_TPL_REDUCE_HALF;
+    constexpr bool kParallelReduction = schMode == POISSONNLLLOSS_TPL_SCH_MODE_2 ||
+                                        schMode == POISSONNLLLOSS_TPL_SCH_MODE_3;
+    using T = std::conditional_t<kHalf, half, float>;
+    if constexpr (schMode == POISSONNLLLOSS_TPL_TINY_HALF || schMode == POISSONNLLLOSS_TPL_TINY_FLOAT) {
+        NsPoissonNllLoss::PoissonNllLossTiny<T> op;
+        op.Run(input_x, target, loss, tilingData);
+    } else if constexpr (kParallelReduction) {
+        NsPoissonNllLoss::PoissonNllLossStatic<T, true, true> op;
+        op.Init(input_x, target, loss, &tilingData, workspace);
+        op.Process();
+    } else if constexpr (schMode == POISSONNLLLOSS_TPL_REDUCE_HALF || schMode == POISSONNLLLOSS_TPL_REDUCE_FLOAT) {
+        NsPoissonNllLoss::PoissonNllLossStatic<T, true> op;
+        op.Init(input_x, target, loss, &tilingData);
+        op.Process();
+    } else if (tilingData.noneDoubleBuffer != 0) {
+        NsPoissonNllLoss::PoissonNllLossStatic<T, false, false, true> op;
+        op.Init(input_x, target, loss, &tilingData);
+        op.Process();
+    } else {
+        NsPoissonNllLoss::PoissonNllLossStatic<T, false> op;
+        op.Init(input_x, target, loss, &tilingData);
+        op.Process();
     }
 }

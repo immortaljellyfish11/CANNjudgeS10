@@ -8,9 +8,11 @@
 
 #include <cstdint>
 
+constexpr int32_t POISSON_FP32_REPEAT = 256 / sizeof(float);
 constexpr int32_t POISSON_REDUCTION_NONE = 0;
 constexpr int32_t POISSON_REDUCTION_SUM = 1;
 constexpr int32_t POISSON_REDUCTION_MEAN = 2;
+constexpr uint32_t POISSON_PARTIAL_SLOT_BYTES = 32;
 
 struct PoissonNllLossTilingData {
     int64_t totalNum = 0;
@@ -19,6 +21,7 @@ struct PoissonNllLossTilingData {
     int32_t full = 0;
     int32_t reduction = POISSON_REDUCTION_MEAN;
     float eps = 1e-8f;
+    int32_t noneDoubleBuffer = 0;
 };
 
 #endif
