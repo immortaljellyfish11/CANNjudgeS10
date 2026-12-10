@@ -28,10 +28,64 @@ TINY = [(shape, axes, False, dtype)
         for dtype in ("float32", "float16", "bfloat16")
         for shape, axes in [((4097, 1), (0,)), ((4097, 1, 1), (0, 2))]]
 
+DTYPES = ("float32", "float16", "bfloat16")
+SPECIAL = [
+    ("copy", (1, 32785), (0,), False),
+    ("row_multicore", (513, 65), (1,), False),
+    ("row_tiles_groups", (2, 8, 17017), (0, 2), True),
+    ("column_groups", (2, 3, 5, 777), (0, 2), True),
+    ("column_mask_repeats", (5, 193), (0,), False),
+    ("column_tiles", (3, 524301), (0,), False),
+]
+
+
+def special_values(name, shape, axes, dtype):
+    """Build reduction-major probes, then restore the original axis order."""
+    remaining = tuple(i for i in range(len(shape)) if i not in axes)
+    order = tuple(axes) + remaining
+    reduced = int(np.prod([shape[i] for i in axes]))
+    outputs = int(np.prod([shape[i] for i in remaining]))
+    if reduced == 1:
+        patterns = np.asarray([0.5, -2, -np.inf, np.inf, np.nan, -np.nan])
+        matrix = np.resize(patterns, outputs).reshape(reduced, outputs)
+    elif name == "column_mask_repeats":
+        # 193 columns fit on one core and span three full compare repeats plus
+        # a tail. Independent classes distinguish the same bit in each repeat.
+        classes = np.random.default_rng(64).integers(0, 4, size=outputs)
+        classes[[0, 63, 64, 127, 128]] = [0, 1, 2, 2, 3]
+        matrix = np.full((reduced, outputs), -2, dtype=np.float32)
+        matrix[reduced // 2, classes == 1] = np.inf
+        matrix[reduced // 2, classes == 2] = np.nan
+        matrix[:, classes == 3] = -np.inf
+    else:
+        # Adjacent lanes take different branches in the same vector. Reversing
+        # the infinity/NaN order checks priority across both tiles and groups.
+        matrix = np.full((reduced, outputs), -2, dtype=np.float32)
+        matrix[-1, ::8] = 1
+        matrix[:, 1::8] = -np.inf
+        matrix[-1, 1::8] = -73
+        matrix[:, 2::8] = -np.inf
+        matrix[-1, 3::8] = np.inf
+        matrix[0, 4::8] = -np.nan
+        matrix[0, 5::8], matrix[-1, 5::8] = np.inf, np.nan
+        matrix[0, 6::8], matrix[-1, 6::8] = np.nan, np.inf
+        matrix[:, 7::8] = -np.inf
+        matrix[0, 7::8] = np.inf
+        if name in ("row_tiles_groups", "column_groups"):
+            # All endpoints are finite for these two outputs. In the row case
+            # index 8508 is inside the second UB tile for every tested dtype.
+            middle = shape[axes[-1]] // 2 if name == "row_tiles_groups" else reduced // 2
+            matrix[:, 3:5] = -2
+            matrix[middle, 3] = np.inf
+            matrix[middle, 4] = np.nan
+    ordered = matrix.reshape(tuple(shape[i] for i in order))
+    return np.ascontiguousarray(ordered.transpose(np.argsort(order)), dtype=dtype)
+
+
 def dims(shape):
     return ",".join(map(str, shape)) or "-"
 
-def run():
+def run(suite="all"):
     lib = ROOT / "build/packages/vendors/reduce_log_sum_exp_custom"
     env = os.environ.copy()
     env["ASCEND_CUSTOM_OPP_PATH"] = str(lib) + os.pathsep + env.get("ASCEND_CUSTOM_OPP_PATH", "")
@@ -43,21 +97,30 @@ def run():
     run_dir = Path(tempfile.mkdtemp(prefix="matrix-", dir=parent))
     rows = []
     jobs = []
-    for index, (shape, axes, keep, dtype) in enumerate(CASES + TINY):
-        values = rng.uniform(-50, 50, shape)
-        if shape == (2, 24001):
-            values[:, 18000:] += 1000
-        if index >= len(CASES):
-            values.fill(-18)
-            values.flat[0] = 0
-        if index in (2, 3):
-            # Identical x and contrasting axes exercise executor reuse in one NPU process.
-            values = np.random.default_rng(177).uniform(-50, 50, shape)
-        x = np.asarray(values, dtype=dtype)
+    datasets = []
+    if suite in ("all", "finite"):
+        for index, (shape, axes, keep, dtype) in enumerate(CASES + TINY):
+            values = rng.uniform(-50, 50, shape)
+            if shape == (2, 24001):
+                values[:, 18000:] += 1000
+            if index >= len(CASES):
+                values.fill(-18)
+                values.flat[0] = 0
+            if index in (2, 3):
+                # Identical x and contrasting axes exercise executor reuse in one NPU process.
+                values = np.random.default_rng(177).uniform(-50, 50, shape)
+            x = np.asarray(values, dtype=dtype)
+            datasets.append((f"case{index:02}", shape, axes, keep, dtype, x))
+    if suite in ("all", "special"):
+        for name, shape, axes, keep in SPECIAL:
+            for dtype in DTYPES:
+                datasets.append((name + "-" + dtype, shape, axes, keep, dtype,
+                                 special_values(name, shape, axes, dtype)))
+    for name, shape, axes, keep, dtype, x in datasets:
         ax = np.asarray(axes, dtype=np.int32)
         expected = impl(x, ax, keep)
         for entry in ("intarray", "tensor"):
-            root = run_dir / f"case{index:02}-{entry}"
+            root = run_dir / f"{name}-{entry}"
             for folder in ("input", "output"):
                 (root / folder).mkdir(parents=True, exist_ok=True)
             (root / "input/x.bin").write_bytes(x.tobytes())
@@ -76,12 +139,20 @@ def run():
             continue
         actual = np.fromfile(path, dtype=dtype).reshape(expected.shape)
         pred, gold = actual.astype(np.float64), expected.astype(np.float64)
-        err = np.max(np.abs(pred - gold))
+        finite = np.isfinite(gold)
+        predicates = (np.isnan, np.isposinf, np.isneginf)
+        masks_ok = all(np.array_equal(test(pred), test(gold)) for test in predicates)
+        err = np.max(np.abs(pred[finite] - gold[finite]), initial=0.0)
         rtol = {"float32": 0.000977, "float16": 0.000977, "bfloat16": 0.0078125}[dtype]
-        ok = np.allclose(pred, gold, rtol=rtol, atol=1.53e-5)
+        ok = masks_ok and np.allclose(pred[finite], gold[finite], rtol=rtol, atol=1.53e-5)
         passed &= ok
-        print(entry, dtype, shape, axes, keep, f"{err:.9g}", "PASS" if ok else "FAIL", flush=True)
+        counts = tuple(int(test(gold).sum()) for test in predicates)
+        print(root.name, dtype, shape, axes, keep, f"nan/+inf/-inf={counts}",
+              f"masks={masks_ok}", f"finite_max_abs={err:.9g}", "PASS" if ok else "FAIL", flush=True)
     return 0 if passed else 1
 
 if __name__ == "__main__":
-    raise SystemExit(run())
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("all", "finite", "special"), default="all")
+    raise SystemExit(run(parser.parse_args().suite))
