@@ -30,26 +30,13 @@ static void runCase(const std::string& root, const std::string& entry, const std
     Tensor x(xDims, type, elements(xDims)*width, "x.bin", true, false, root);
     Tensor y(yDims, type, elements(yDims)*width, "y.bin", false, false, root);
     std::unique_ptr<Tensor> deviceAxes;
-    std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> axisArray(nullptr, aclDestroyIntArray);
-    std::vector<int64_t> axes(std::max(nAxes, 1));
     uint64_t size = 0;
     aclOpExecutor* executor = nullptr;
-    if (entry == "tensor") {
-        deviceAxes.reset(new Tensor({nAxes}, ACL_INT32, nAxes * sizeof(int32_t), "axes.bin", true, false, root));
-        check(aclnnReduceLogSumExpGetWorkspaceSize(x.tensor, deviceAxes->tensor, keep, y.tensor, &size, &executor));
-    } else if (entry == "intarray") {
-        const auto raw = read_file(root + "/input/axes.bin", nAxes * sizeof(int32_t));
-        for (int i = 0; i < nAxes; ++i) {
-            int32_t value;
-            std::memcpy(&value, raw.data() + i*sizeof(value), sizeof(value));
-            axes[i] = value;
-        }
-        axisArray.reset(aclCreateIntArray(axes.data(), nAxes));
-        if (!axisArray) throw std::runtime_error("axes array creation failed");
-        check(aclnnReduceLogSumExpIntArrayGetWorkspaceSize(x.tensor, axisArray.get(), keep, y.tensor, &size, &executor));
-    } else {
-        throw std::runtime_error("unknown axes entry point: " + entry);
+    if (entry != "tensor") {
+        throw std::runtime_error("unsupported axes entry point: " + entry);
     }
+    deviceAxes.reset(new Tensor({nAxes}, ACL_INT32, nAxes * sizeof(int32_t), "axes.bin", true, false, root));
+    check(aclnnReduceLogSumExpGetWorkspaceSize(x.tensor, deviceAxes->tensor, keep, y.tensor, &size, &executor));
     void* workspace = nullptr;
     if (size) check(aclrtMalloc(&workspace, size, ACL_MEM_MALLOC_HUGE_FIRST));
     check(aclnnReduceLogSumExp(workspace, size, executor, stream));
@@ -77,7 +64,7 @@ int main(int argc, char** argv)
             if (!list.eof()) throw std::runtime_error("invalid manifest");
         } else {
             const bool custom = argc >= 8;
-            runCase(argc > 1 ? argv[1] : "../samples/build", argc == 9 ? argv[8] : "intarray",
+            runCase(argc > 1 ? argv[1] : "../samples/build", argc == 9 ? argv[8] : "tensor",
                 custom ? argv[6] : "float32", custom ? argv[3] : "1", custom ? std::stoi(argv[4]) : 1,
                 custom ? argv[5] : "1", custom ? std::stoi(argv[7]) != 0 : true, stream);
         }

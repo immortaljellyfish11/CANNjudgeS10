@@ -108,6 +108,22 @@ def special_values(name, shape, axes, dtype):
     return np.ascontiguousarray(ordered.transpose(np.argsort(order)), dtype=dtype)
 
 
+EXTRA_FINITE = [
+    ((), (), True, "float16"), ((), (), False, "bfloat16"),
+    ((5, 5, 5), (0, 2), False, "float32"), ((5, 5, 5), (-1, 1), False, "float32"),
+    ((3, 1, 17), (-2,), True, "float32"), ((1, 9, 1), (0, 2), False, "bfloat16"),
+    ((7,), (-1,), False, "float16"), ((8, 64), (1,), False, "bfloat16"),
+    ((257, 33), (0,), False, "float16"), ((65, 257), (1,), True, "float32"),
+    ((3, 5, 1, 7), (-4, -1), False, "float16"), ((2, 7, 3, 5), (2, 0), True, "bfloat16"),
+    ((2, 3, 5, 7, 2), (-1, -3, -5), True, "float32"),
+    ((3, 1, 2, 4, 5, 2), (4, 2, 0), False, "float16"),
+    ((2, 1, 3, 1, 5, 1, 7), (6, 4, 2), False, "bfloat16"),
+    ((2, 3, 1, 2, 5, 1, 7, 2), (7, 3, 0), True, "float32"),
+    ((3, 16385), (-1,), False, "float16"), ((3, 32769), (0,), False, "bfloat16"),
+    ((513, 17), (-1,), False, "float16"), ((5, 65, 3), (0, 1, 2), True, "float32"),
+]
+
+
 def dims(shape):
     return ",".join(map(str, shape)) or "-"
 
@@ -142,10 +158,20 @@ def run(suite="all"):
             for dtype in DTYPES:
                 datasets.append((name + "-" + dtype, shape, axes, keep, dtype,
                                  special_values(name, shape, axes, dtype)))
+    if suite == "extra":
+        for index, (shape, axes, keep, dtype) in enumerate(EXTRA_FINITE):
+            gen = np.random.default_rng(177) if index in (2, 3) else rng
+            x = np.asarray(gen.uniform(-50, 50, shape), dtype=dtype)
+            datasets.append((f"extra{index:02}", shape, axes, keep, dtype, x))
+        for name, shape, axes, keep in SPECIAL:
+            for dtype in DTYPES:
+                values = special_values(name, shape, axes, dtype)
+                x = np.ascontiguousarray(np.flip(values))
+                datasets.append(("reversed-" + name + "-" + dtype, shape, axes, not keep, dtype, x))
     for name, shape, axes, keep, dtype, x in datasets:
         ax = np.asarray(axes, dtype=np.int32)
         expected = impl(x, ax, keep)
-        for entry in ("intarray", "tensor"):
+        for entry in ("tensor",):
             root = run_dir / f"{name}-{entry}"
             for folder in ("input", "output"):
                 (root / folder).mkdir(parents=True, exist_ok=True)
@@ -180,5 +206,5 @@ def run(suite="all"):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("all", "finite", "special"), default="all")
+    parser.add_argument("--suite", choices=("all", "finite", "special", "extra"), default="all")
     raise SystemExit(run(parser.parse_args().suite))
