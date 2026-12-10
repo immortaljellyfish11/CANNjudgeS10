@@ -9,32 +9,42 @@ namespace NsMish {
 using namespace AscendC;
 
 template <typename Element>
+using Compute = typename std::conditional<std::is_same<Element, half>::value, half, float>::type;
+
+template <typename Element>
 __aicore__ inline void Evaluate(LocalTensor<Element> output, LocalTensor<Element> input,
-    LocalTensor<float> wide, LocalTensor<float> exponential, LocalTensor<float> gate, uint32_t count)
+    LocalTensor<Compute<Element>> scratch, uint32_t stride, uint32_t count)
 {
-    if constexpr (std::is_same<Element, float>::value) {
-        wide = input;
+    using T = Compute<Element>;
+    auto exponential = scratch;
+    auto gate = scratch[stride];
+    LocalTensor<T> x;
+    if constexpr (std::is_same<Element, bfloat16_t>::value) {
+        x = scratch[2 * stride];
+        Cast(x, input, RoundMode::CAST_NONE, count);
     } else {
-        Cast(wide, input, RoundMode::CAST_NONE, count);
+        x = input;
     }
+    // exp(5) * (exp(5) + 2) fits in half. The gate rounds to one at the cap.
+    constexpr float cap = std::is_same<T, half>::value ? 5.0f : 10.0f;
     SetMaskCount();
-    SetVectorMask<float>(0, count);
+    SetVectorMask<T>(0, count);
     const UnaryRepeatParams unary;
     const BinaryRepeatParams binary;
-    Mins<float, false>(exponential, wide, 10.0f, MASK_PLACEHOLDER, 1, unary);
-    Exp<float, false>(exponential, exponential, MASK_PLACEHOLDER, 1, unary);
-    Adds<float, false>(gate, exponential, 2.0f, MASK_PLACEHOLDER, 1, unary);
-    Mul<float, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
-    Adds<float, false>(exponential, gate, 2.0f, MASK_PLACEHOLDER, 1, unary);
-    Div<float, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
-    if constexpr (std::is_same<Element, float>::value) {
-        Mul<float, false>(output, wide, gate, MASK_PLACEHOLDER, 1, binary);
+    Mins<T, false>(exponential, x, static_cast<T>(cap), MASK_PLACEHOLDER, 1, unary);
+    Exp<T, false>(exponential, exponential, MASK_PLACEHOLDER, 1, unary);
+    Adds<T, false>(gate, exponential, static_cast<T>(2), MASK_PLACEHOLDER, 1, unary);
+    Mul<T, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
+    Adds<T, false>(exponential, gate, static_cast<T>(2), MASK_PLACEHOLDER, 1, unary);
+    Div<T, false>(gate, gate, exponential, MASK_PLACEHOLDER, 1, binary);
+    if constexpr (std::is_same<Element, bfloat16_t>::value) {
+        Mul<T, false>(gate, gate, x, MASK_PLACEHOLDER, 1, binary);
     } else {
-        Mul<float, false>(gate, gate, wide, MASK_PLACEHOLDER, 1, binary);
+        Mul<T, false>(output, x, gate, MASK_PLACEHOLDER, 1, binary);
     }
     SetMaskNorm();
     ResetMask();
-    if constexpr (!std::is_same<Element, float>::value) {
+    if constexpr (std::is_same<Element, bfloat16_t>::value) {
         Cast(output, gate, RoundMode::CAST_RINT, count);
     }
 }
@@ -69,19 +79,15 @@ __aicore__ inline void SingleTile(GlobalTensor<Element> dest, GlobalTensor<Eleme
 {
     const uint32_t capacity = (count + 63) / 64 * 64;
     const uint32_t typedBytes = capacity * sizeof(Element);
-    const uint32_t wideBytes = capacity * sizeof(float);
+    using T = Compute<Element>;
     LocalTensor<Element> input(TPosition::VECIN, 0, capacity);
     LocalTensor<Element> output(TPosition::VECOUT, typedBytes, capacity);
-    LocalTensor<float> exponential(TPosition::VECCALC, 2 * typedBytes, capacity);
-    LocalTensor<float> gate(TPosition::VECCALC, 2 * typedBytes + wideBytes, capacity);
-    LocalTensor<float> wide;
-    if constexpr (!std::is_same<Element, float>::value) {
-        wide = LocalTensor<float>(TPosition::VECCALC, 2 * typedBytes + 2 * wideBytes, capacity);
-    }
+    constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
+    LocalTensor<T> scratch(TPosition::VECCALC, 2 * typedBytes, slices * capacity);
     ReadTile(input, source, count);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    Evaluate(output, input, wide, exponential, gate, count);
+    Evaluate(output, input, scratch, capacity, count);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WriteTile(dest, output, count);
@@ -94,14 +100,12 @@ public:
     {
         pipe.InitBuffer(inputQueue, 2, tile * sizeof(Element));
         pipe.InitBuffer(outputQueue, 2, tile * sizeof(Element));
-        constexpr uint32_t slices = std::is_same<Element, float>::value ? 2 : 3;
-        pipe.InitBuffer(scratch, slices * tile * sizeof(float));
-        auto exponential = scratch.Get<float>();
-        auto gate = exponential[tile];
-        LocalTensor<float> wide;
-        if constexpr (!std::is_same<Element, float>::value) {
-            wide = exponential[2 * tile];
-        }
+        using T = Compute<Element>;
+        constexpr uint32_t slices = std::is_same<Element, bfloat16_t>::value ? 3 : 2;
+        constexpr uint32_t padding = std::is_same<Element, float>::value ? 0 : 256 / sizeof(T);
+        const uint32_t stride = tile + padding;
+        pipe.InitBuffer(scratch, slices * stride * sizeof(T));
+        auto workspace = scratch.Get<T>();
         Enqueue(source, tile);
         for (int64_t offset = 0; offset < length; offset += tile) {
             const int64_t remaining = length - offset;
@@ -112,7 +116,7 @@ public:
             }
             auto input = inputQueue.DeQue<Element>();
             auto output = outputQueue.AllocTensor<Element>();
-            Evaluate(output, input, wide, exponential, gate, count);
+            Evaluate(output, input, workspace, stride, count);
             outputQueue.EnQue(output);
             inputQueue.FreeTensor(input);
             auto ready = outputQueue.DeQue<Element>();
@@ -147,10 +151,14 @@ __aicore__ inline void Run(GM_ADDR input, GM_ADDR output, const MishTilingData& 
     GlobalTensor<Element> dest;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(input) + start, length);
     dest.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(output) + start, length);
-    const bool bypassL2 = data.ubFactor < 0;
-    const int64_t tile = bypassL2 ? -data.ubFactor : data.ubFactor;
-    if (bypassL2) {
-        source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    int64_t tile = data.ubFactor;
+    if (tile < 0) {
+        const int64_t encoded = -tile;
+        const bool retainInput = (encoded & 1) != 0;
+        tile = encoded & ~int64_t{1};
+        if (!retainInput) {
+            source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        }
         dest.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     }
     if (length <= tile) {
