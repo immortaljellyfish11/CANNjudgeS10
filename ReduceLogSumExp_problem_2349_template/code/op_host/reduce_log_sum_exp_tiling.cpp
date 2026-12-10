@@ -25,11 +25,12 @@ constexpr int64_t kMinUbFactor = 256;
 constexpr int64_t kMaxUbFactor = 16384;
 constexpr int64_t kVectorAlign = 64;
 
-static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize)
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, uint32_t& aivCores)
 {
     fe::PlatFormInfos* platformInfo = context->GetPlatformInfo();
     OP_CHECK_NULL_WITH_CONTEXT(context, platformInfo);
     platform_ascendc::PlatformAscendC ascendPlatform(platformInfo);
+    aivCores = ascendPlatform.GetCoreNumAiv();
     ascendPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     OP_CHECK_IF(ubSize <= static_cast<uint64_t>(kReserveUbBytes), OP_LOGE(context, "UB size is too small"),
         return ge::GRAPH_FAILED);
@@ -54,11 +55,31 @@ static int64_t AlignDown(const int64_t value, const int64_t align)
     return value / align * align;
 }
 
+// Assign complete GM data blocks to cores and leave short vector spans intact.
+static uint32_t ChooseBlockDim(const ReduceLogSumExpTilingData& t, int64_t typeSize, uint32_t aivCores)
+{
+    if (aivCores <= 1 || t.outputCount <= 16) return 1;
+    constexpr int64_t kCopyBytesPerCore = 32 * 1024;
+    constexpr int64_t kReductionElementsPerCore = 1024;
+    constexpr int64_t kColumnElementsPerCore = 256;
+    const int64_t gmBlockElements = 32 / typeSize;
+    int64_t minOutputs;
+    if (t.reduceCount == 1) {
+        minOutputs = kCopyBytesPerCore / typeSize;
+    } else {
+        minOutputs = std::max(gmBlockElements, 1 + (kReductionElementsPerCore - 1) / t.reduceCount);
+        if (!t.lastAxisReduced) minOutputs = std::max(minOutputs, kColumnElementsPerCore);
+    }
+    const int64_t usefulCores = std::max<int64_t>(1, t.outputCount / minOutputs);
+    return static_cast<uint32_t>(std::min<int64_t>(aivCores, usefulCores));
+}
+
 static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
 {
     uint64_t ubSize = 0;
+    uint32_t aivCores = 0;
     OP_CHECK_IF(
-        GetPlatformInfo(context, ubSize) != ge::GRAPH_SUCCESS, OP_LOGE(context, "failed to get platform info"),
+        GetPlatformInfo(context, ubSize, aivCores) != ge::GRAPH_SUCCESS, OP_LOGE(context, "failed to get platform info"),
         return ge::GRAPH_FAILED);
 
     const gert::StorageShape* inputStorageShape = context->GetInputShape(0);
@@ -143,7 +164,7 @@ static ge::graphStatus ReduceLogSumExpTilingFunc(gert::TilingContext* context)
     size_t* workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
     workspaceSizes[0] = kWorkspaceSize;
-    context->SetBlockDim(1);
+    context->SetBlockDim(ChooseBlockDim(*tiling, typeSize, aivCores));
 
     uint64_t tilingKey = REDUCELOGSUMEXP_TPL_SCH_MODE_FP32;
     if (dataType == ge::DT_FLOAT16) {

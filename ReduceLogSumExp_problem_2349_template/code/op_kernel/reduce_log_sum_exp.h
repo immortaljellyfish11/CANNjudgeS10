@@ -36,9 +36,21 @@ public:
 
     __aicore__ inline void Process()
     {
+        int64_t begin = 0;
+        int64_t end = t->outputCount;
+        const uint32_t blocks = GetBlockNum();
+        if (blocks > 1) {
+            const uint32_t id = GetBlockIdx();
+            constexpr int64_t align = 32 / sizeof(T);
+            const int64_t units = t->outputCount / align;
+            const int64_t perCore = units / blocks;
+            const int64_t extra = units % blocks;
+            begin = (id * perCore + (id < extra ? id : extra)) * align;
+            if (id + 1 < blocks) end = begin + (perCore + (id < extra)) * align;
+        }
         if (t->reduceCount == 1) {
-            for (int64_t off = 0; off < t->outputCount; off += t->ubFactor) {
-                const int n = Tile(t->outputCount - off);
+            for (int64_t off = begin; off < end; off += t->ubFactor) {
+                const int n = Tile(end - off);
                 auto raw = rawIn.Get<T>();
                 DataCopyPad(raw, input[off], Params(n), DataCopyPadExtParams<T>{});
                 Fence<HardEvent::MTE2_MTE3>();
@@ -46,13 +58,20 @@ public:
                 Fence<HardEvent::MTE3_MTE2>();
             }
         } else if (t->lastAxisReduced) {
-            for (int64_t out = 0; out < t->outputCount; ++out) ReduceRow(out);
+            for (int64_t out = begin; out < end; ++out) ReduceRow(out);
         } else {
-            for (int64_t group = 0; group < t->outerCount; ++group) {
+            int64_t group = begin / t->innerSize;
+            int64_t col = begin % t->innerSize;
+            while (begin < end) {
                 const int64_t base = Offset(group, t->groupDims);
-                for (int64_t col = 0; col < t->innerSize; col += t->ubFactor) {
-                    ReduceColumns(base + col, group*t->innerSize + col, Tile(t->innerSize - col));
+                const int64_t groupLeft = t->innerSize - col;
+                const int64_t span = groupLeft < end - begin ? groupLeft : end - begin;
+                for (int64_t j = 0; j < span; j += t->ubFactor) {
+                    ReduceColumns(base + col + j, begin + j, Tile(span - j));
                 }
+                begin += span;
+                ++group;
+                col = 0;
             }
         }
     }

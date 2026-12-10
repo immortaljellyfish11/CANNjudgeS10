@@ -7,3 +7,7 @@ find_library(OP_LIBRARY cust_opapi PATHS "${OPP_ROOT}/op_api/lib" NO_DEFAULT_PAT
 add_executable(sample test_aclnn_reduce_log_sum_exp.cpp)
 target_include_directories(sample PRIVATE "${OP_INCLUDE}" "$ENV{ASCEND_HOME_PATH}/include")
 target_link_libraries(sample PRIVATE "${OP_LIBRARY}" "$ENV{ASCEND_HOME_PATH}/lib64/libascendcl.so" "$ENV{ASCEND_HOME_PATH}/lib64/libnnopbase.so")
+
+add_executable(benchmark benchmark_reduce_log_sum_exp.cpp)
+target_include_directories(benchmark PRIVATE "${OP_INCLUDE}" "$ENV{ASCEND_HOME_PATH}/include")
+target_link_libraries(benchmark PRIVATE "${OP_LIBRARY}" "$ENV{ASCEND_HOME_PATH}/lib64/libascendcl.so" "$ENV{ASCEND_HOME_PATH}/lib64/libnnopbase.so")
